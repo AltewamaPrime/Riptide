@@ -1,0 +1,449 @@
+# Riptide — working journal
+
+Kept so nothing is re-researched. Append, don't rewrite. Each entry: what we
+saw, what caused it, what fixed it, and how to spot it next time.
+
+## Project state and rules
+
+- **Project:** Riptide — a fork of `readmet3xt-lab/foxhound` (base
+  `v0.2.0-pre.5`, `7c53527`), which is built on `Marvisak/VIctory`.
+- **Repo (local):** `VIctory-research\repos\foxhound-polish`. Branches:
+  `pre5`, `branding` (README), `perf/dynamic-wait` (inert port, local only).
+- **GitHub:** `Nixitov/Riptide`. **Rule: nothing is pushed before the user
+  tests it.** Only the README has been pushed.
+- **Machine:** RTX 5070 12 GB, Win 11, 1080p out / 720p internal, DLSS Quality
+  + Frame Generation, Series S profile.
+- **Launchers:** `play-gta.ps1` (frozen shipped), `play-gta-pre5.ps1`,
+  `play-gta-dynwait.ps1`, `play-gta-lowcopy.ps1`. Each has its own prepare stamp;
+  caches live under `%LOCALAPPDATA%\victory\<build>`.
+- **Save:** `%LOCALAPPDATA%\victory\foxhound-polish\data`. The Polish/experimental
+  builds use a copy so the frozen build's save cannot be corrupted. Sync it with
+  robocopy when moving between builds.
+- **Prepare** = `victory shaders` (2–4 min, or seconds when warm) then
+  `victory warm` (about 16 min for ~88k pipelines). A new cache directory needs
+  **three** files copied from an older cache before `warm` can work:
+  `known-pipelines.bin`, `known-shaders.bin`, `early-pipelines.txt`.
+  Without `known-shaders.bin` warm prints `N to make` and then `0 made`,
+  exit 0 — a silent no-op.
+
+## Measured baseline (pre.5, this machine, same save)
+
+| Scene | fps | Notes |
+|---|---|---|
+| Menu | 30.0 | 97 draws, GPU idle |
+| World driving, >=2k draws | median **20.9** (2.8–30.3) | 90 samples |
+| Heavy >=6k draws | median **18.9** | 42 samples |
+| 5,902 draws | 27.1 | 36.9 ms: copies 11.7 ms/49.6 MB, copy-back 6.7 ms, GPU 0.0 |
+| 9,602 draws | 14.0 | 71.4 ms: copies 19.7 ms/77 MB, GPU 2.5 |
+
+The frame is single-thread bound; the GPU is idle. Copy throughput is
+~4.2 MB/ms, so the cost follows the bytes the title changes, which follows the
+draw count.
+
+## Bug journal
+
+### 1. `0xC0000005`, write to address 0, in a game worker thread
+- **Symptom:** prologue loads, goes black, crashes ~51–95 s in. Two dumps at the
+  same offset (`victory-image-*.dll + 0x23cf683`), preceded by
+  `0x80000003` breakpoint in `nvgpucomp64.dll`. No TDR, no Windows error event.
+- **Cause:** our hand-ported **compute-pipeline wait** (`VICTORY_PIPELINE_COMPUTE_WAIT`,
+  fxceless #1312). Builds with it crashed; the same build without it did not.
+- **Fix:** do not carry that patch. pre.5 does not have it and is stable.
+- **Detect:** `grep "unhandled exception"` in the log; dump at the same image
+  offset twice = deterministic. `0x80000003` in `nvgpucomp64.dll` first is the
+  tell.
+- **Note:** the dump files land in `%LOCALAPPDATA%\victory\<build>\data\7952987A\temp`.
+
+### 2. Stale/blocky frames: stair-stepped dark blocks on water and skin
+- **Symptom:** big rectangular blocks that keep old content.
+- **Cause:** VRAM exhaustion — Streamline logs `Exceeded VRAM budget` and
+  `the output keeps what it had`, so the upscale is skipped and the frame keeps
+  stale pixels. FG also turns off (`code=39 out of VRAM`).
+- **Fix:** remove VRAM-hungry switches. `VICTORY_RIPE_BLOCKS=12` (+768 MB) and
+  `VICTORY_CARD_ROOM_FOR_TARGETS_MB=512` (too little reserved for targets) both
+  caused it. Shipped config: `RIPE_BLOCKS=0`, no `CARD_ROOM` override. pre.5
+  halves the Series S reserve itself.
+- **Detect:** count `Exceeded VRAM budget` per session (want 0 in play; a few in
+  a 10-second load window is tolerable).
+
+### 3. "14 fps, but stable" — it is the scene, not a cap
+- **Symptom:** 14 fps feels like a limit.
+- **Cause:** 8,000–9,600 draws/frame in the dense open world; 14 fps at 71 ms.
+  The same build does 27–30 fps at 4,000–6,000 draws.
+- **Detect:** the frame line prints `N draws/frame`. Compare at matched draws.
+
+### 4. First minutes are terrible (2–3 fps)
+- **Symptom:** after loading, everything stutters, then settles.
+- **Cause:** first-visit pipeline compilation and streaming;
+  `VICTORY_FIRST_HOLD` keeps the last picture. Also 121 VRAM warnings inside a
+  10-second window at load.
+- **Not fixed.** Mitigations: pipeline book + warm; `VICTORY_FIRST_HOLD`.
+
+### 5. `victory warm` silently does nothing
+- **Symptom:** "Compiling the pipelines…" then `0 made in N s`, stamp written.
+- **Cause:** missing `known-shaders.bin` (or the other two book files) in the
+  cache's `pipelines` directory.
+- **Fix:** copy all three; the launcher now re-asks `warm --limit 0` and only
+  stamps if it answers `0 to make`.
+- **Detect:** `warm-done.txt` empty after a warm that claimed to run.
+
+### 6. The sky/cloud squares and flickering water tiles
+- **Cause:** the cloud pass's tile sort (about 1 tile in 11 lost) and the
+  wave64-on-32-lane group barrier inside a loop; out-of-bounds LDS.
+- **Fix:** upstream `454ffea` (reflections/water) and pre.2/pre.5
+  (`LDS_LOOP_ATOMICS`, `LDS_BOUNDS`). In our base already.
+- **Detect:** `does not translate` lines; visual: clear sky after a cutscene.
+
+### 7. Violet/magenta papers, irises, vegetation
+- **Cause:** magenta probe leftovers surviving the ambient raise, and the
+  screen-probe activation pass being skipped.
+- **Fix:** the violet filter (NVIDIA `826ba15`, also in pre.2+) and
+  `VICTORY_ACTIVATE_RAYS=1`.
+- **Detect:** `no stand-in for the indirect light` in the log.
+
+### 8. `VICTORY_DYNAMIC_WAIT` did nothing (and that is fine)
+- **Symptom:** ported the stall fix; no change.
+- **Cause:** our host heap has 262,144 dynamic slots and never exhausts them —
+  the log line reads `0.00 draws found none`, 83k–134k free.
+- **Meaning:** the 19.7 ms stall needs a configuration with far fewer slots.
+  Keep the port off; do not claim it.
+
+### 9. The 78–298 "dropped draws" are not a bug
+- `0x218`/`0x1c8` are `DeserializeCompute/GraphicsPipelineStateX` — the title
+  offering precompiled *console* pipelines. Declining is correct; it rebuilds.
+- The 198 "container without a program" are geometry-stage halves of one
+  voxelization pass; no title pipeline has a GS/HS/DS stage.
+
+### 10. Launchers that silently differ from the build
+- The repo's own `scripts/play-foxhound.ps1` and `Play-VIctory.cmd` still set
+  `NO_WAIT=1` / `LEVELS_ON_DEMAND=1`. Do not launch through them.
+
+## Decision log
+
+- Own upscaler at 0.70 and 810p+ are dead ends (title breakpoint / FSR4 gates).
+- DLSS Quality + FG at 720p internal is the path: 29–31 fps in light scenes.
+- Do not port: compute-wait (crash), thread tickets without a proper A/B,
+  wave pairs until the crash question is settled, `TEXTURE_NO_WAIT=1`.
+- Keep: `TEXTURE_NO_WAIT=0`, `CATCHUP=1`, `ACTIVATE_RAYS=1`, `PAGE_WRITES=2`,
+  `AMBIENT_MOST=2`, `HELPER_PRIORITY=1`, `RIPE_BLOCKS=0`.
+
+## Second audit (2026-11-28, quality + stability)
+
+### Corrections to earlier notes
+- **`0.0 on the GPU` is not a GPU measurement on Series S.** Every Series S
+  build reads 0–2 ms there while `the card's clock` says 60–80 % of the frame
+  has our work queued. Use the card-clock line, not that field.
+- **The 121 VRAM warnings are pool fragmentation, not the target reserve.**
+  At the burst the pool had 11,069 MB committed of 11,175 MB while only
+  9,748 MB was held: ~1.3 GB of free space *inside* 64 MB blocks. DLSS asked
+  for a few hundred MB, found 106 MB free, failed. The 1,536 MB "for targets"
+  reserve reads 0 because the title's own targets (~1.9 GB at 720p) consumed it.
+- **Our launchers are missing two switches pre.5 ships in its own script:**
+  `VICTORY_PASSES_HOT=1` and `VICTORY_TEXSPK_PASS_MS=8`. Texture pass costs
+  840–1,243 ms per 5 s (≈10 ms/frame) and helpers wake late. Upstream measured
+  26.8 → 31.3 fps and worst frame 525 → 145 ms.
+- **`VICTORY_FIRST_HOLD` is inert on a warm start**: it is gated on
+  `cold_start()`, false when the pipeline library loaded. A 1,376-PSO burst gave
+  469 ms frames and no hold line.
+- **A constant 14.0 fps is a limiter**, not load (upstream #20): check
+  `VICTORY_FRAME_INTERVAL_MS`, NVIDIA Max Frame Rate, or the NVIDIA app's DLSS
+  Override. Our logs vary with draws, so not us — but check the app anyway.
+
+### New bug entries
+
+### 11. VRAM squeeze at scene loads (121 warnings in 11 s)
+- **Fix candidates:** `VICTORY_TEXTURE_ROOM_PERCENT=86` (real headroom; then 88)
+  or pre-allocating DLSS at startup (proper, code). Not `CARD_ROOM_MB` /
+  `_SETTLE_MS` — targets already eat that reserve at 720p.
+- **Detect:** count `Exceeded VRAM budget`; the first
+  `textures made in the PC's memory` is the squeeze.
+
+### 12. First-visit compile burst
+- 469.7 ms frame, 1,434 draws dropped, 1,376 PSOs being made, ~90 s of 280 ms
+  frames. A never-seen area cannot be smooth; options are extending the hold
+  (capped) or pre-creating the early list in-process.
+- **Detect:** `N being made` in the frame line; next run should show the library
+  loaded and no burst.
+
+### 13–15. DLSS/FG facts
+- `jitter=[0,0]` is the title's value (`FfxFsr2DispatchDescription`); we cannot
+  create jitter without also offsetting the title's projection.
+- FG's camera is fabricated: projection from FOV, `camera_pos=[0,0,0]`,
+  `clip_to_prev_clip=identity`. Misplaced geometry on turns is expected.
+  Cheapest first step: find the scene's projection/view in a RenderDoc capture
+  (m11 ≈ 1/tan(fov/2)), then `clip_to_prev_clip = P·V_now · (P·V_prev)⁻¹`.
+
+### 16–19. Smaller items
+- 198 `texture picked by index changed after its upload` per session: silent
+  write, self-corrects; watch if it grows with visible flicker.
+- 5 compute programs still have no wave32 form; mostly dormant (1 dropped
+  dispatch/session). Do not chase the water boxes here first.
+- 43.7 GB of texture uploads in 13 min (684,970 uploads, 71,386 passed over
+  unmapped): thrash vs title streaming unresolved.
+
+### 20–21. Already fixed, do not re-research
+- Eviction slowing over a session: fixed in pre.4 (`let_go_idle` stamp).
+- Guard-lock waits: pre.5 defaults `FAULT_UNLOCKED=1`; our log shows 0 ms.
+  Do not port `PORT_GUARD` blind.
+
+### Next experiments, in order
+1. `VICTORY_PASSES_HOT=1` + `VICTORY_TEXSPK_PASS_MS=8` — 10 min, no risk.
+2. `VICTORY_TEXTURE_ROOM_PERCENT=86` — 10 min, then 88; prove with
+   `Exceeded VRAM budget = 0`.
+3. Open-water boxes: four screenshots, same spot — baseline;
+   `AMBIENT_SPECULAR=0`; `LOOPS_WAVE=2` + `WAVE_WHY=1`; `LEAVE_OUT=02384a60…`
+   only. Whichever changes the box names the pass.
+4. Then the refresh cost: 19.3 ms of a 50.9 ms frame at 8,864 draws, 8,290 of
+   9,705 ranges copying nothing — a per-64 KiB-block last-write summary is the
+   structural fix (1–2 days).
+5. Copy volume: 23.1 ms / 87.4 MB at 8,864 draws, 3.8 MB/ms — profile the
+   busiest ranges before cutting anything.
+
+
+### Result: room percent 86 (2026-11-28, 14-minute session)
+- Exceeded VRAM budget: **0** (was 5,829 in the 35-minute lowcopy session, 121 in the first pre.5 run).
+- Textures in PC memory: 807 lines (was 1,935).
+- fps: heavy >=6k median **18.9** (11.5-25.9), world 2-6k **26.0**, menu 30.
+- Queue: 9,579 MB in use, 803 free, 86 % of budget, as designed.
+- Longest frame 211.6 ms (a 4.7 fps line).
+- **Keep VICTORY_TEXTURE_ROOM_PERCENT=86.**
+
+### Result: refresh fast path (reffast, 2026-11-28)
+- Texture pass: **763 -> 477 ms per 5 s (-37 %)**, which is the mechanism working.
+- Steady state, compile frames (eing made > 0) excluded, same draws:
+  2-5k 26.7 -> 30.0; 5-7k 21.5 -> 22.2; 7-9k 18.7 -> 19.7; 9k+ 15.4 -> 14.2 (noise).
+- The apparent 6-8k collapse was first-visit pipeline compiles: 1,442 pipelines
+  being made, 3.5 fps for ~30 s, then recovery. **Never bucket A/B without
+  excluding eing made > 0.**
+- Watch changed after its upload (142 -> 200 between sessions): if it grows
+  with a visible stale texture, the fast path is skipping a dirty page.
+- Verdict: keep as a candidate, small win, no regression. Not pushed.
+
+### GPU-only copyback (maren VICTORY_GPU_ONLY_COPYBACK): rejected, not portable
+- **What it is:** promote a large card buffer to GPU-only when the title never
+  touches it on the CPU; demote (sticky) on a CPU read or upload. Mode 1 by
+  uploads, mode 2 by disjoint pieces.
+- **Why it cannot be ported:** our shadow model has **no CPU-read hook**. The
+  feature needs to know when the title reads bytes the GPU wrote
+  (
+ote_cpu_read/gpu_only_note_fetched in maren's host.rs). Our tree has
+  zero occurrences of 
+ote_cpu_read, 
+ote_fetched, gpu_only; the title
+  reads title memory directly through data pointers, and the copy-back *is*
+  the sync. Skipping it would serve stale bytes with no detection.
+- **Size/shape:** maren's shadow.rs is 7,436 lines against our 5,801, with a
+  different Card/staging/read model; this is a redesign, not a port.
+- **Consequence:** the 87 MB / 23 ms copy-back at 9k+ draws is **not**
+  removable by promotion. The only safe reductions are memory-type based
+  (VICTORY_WC_NO_BACK, already on) or knowing which buffers the title never
+  reads, which we cannot observe.
+- **Instead:** VICTORY_FILL_TITLE=1 (documented 30 ms wait in a 130 ms frame;
+  peppa measured -11 ms mean), launcher play-gta-fill.ps1 ready. Risk: a
+  constant a flight really writes can be read one flight stale.
+
+### One launcher, one Steam option (2026-11-28)
+- C:\Users\Nix\Desktop\play-riptide.ps1 is now the only launcher, and the
+  permanent Steam target:
+  -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Nix\Desktop\play-riptide.ps1"
+- The build and switches come from a profile name in
+  %LOCALAPPDATA%\victory\riptide\profile.txt, so Steam never changes again.
+  Chooser: desktop Riptide profile.cmd (tools\riptide-profile.ps1).
+- Profiles: est (victory-pre5.exe, the measured set), effast, ill
+  (+VICTORY_FILL_TITLE=1), effast-fill. One shared cache and save copy, a
+  per-profile prepare stamp, so switching never re-prepares a prepared build.
+- -Show prints what would run; -ListProfiles shows readiness; -Use x
+  overrides for one launch. The window title carries the profile.
+- Play-tests stay human (user chose this): I build and instrument, the user
+  plays. No unattended game runs.
+
+### Where the frame actually goes (2026-11-28, log 180607, 264 joined samples)
+Steady frames only (eing made = 0), each frame line joined to that second's
+card-clock line:
+
+| draws | frame | card busy | card idle while WE work |
+|---|---|---|---|
+| 2-4k | 34.2 | 54 % | 13.2 ms (39 %) |
+| 4-6k | 36.3 | 67 % | 10.2 ms (28 %) |
+| 6-8k | 75.5 | 47 % | 11.7 ms (16 %) |
+| 8-10k | 87.7 | 46 % | 19.8 ms (23 %) |
+| 10-12k | 133.8 | 37 % | 23.0 ms (17 %) |
+
+- **The GPU is not the bottleneck at high draws.** At 8k+ the card sits with an
+  empty queue 20-26 ms of every frame *while our submitting thread prepares*.
+  That is dead GPU time, and it is the single clearest statement of the problem.
+- Broken down at 10k+: frame 77.9, preparing 41.9 (copies 24.0, other 10.5,
+  copy-back 5.1, textures 2.4), and ~36 ms outside preparing (title threads
+  and the 30 fps cap in light scenes).
+- So the frame is CPU-bound; removing CPU ms is a direct ms off the frame until
+  the GPU work (~40 ms at 8k+) becomes the limit. Ceiling if the CPU side were
+  free: ~40-50 ms = 20-25 fps at 9k+, against 12-14 today.
+- Consequence: every big item below is judged by "does it remove CPU ms from
+  prepare", and the four investigations (lazy upload, in-place, copy
+  throughput, texture thrash) all target exactly that.
+
+### Finding: the 43.7 GB of texture uploads is mostly legitimate streaming
+Investigated read-only; cites are in the audit, not repeated here.
+- Counters: HEAP_TEXTURES / HEAP_TEXTURE_BYTES are incremented once per
+  uploaded slot at draw.rs:3665, and the byte value is the whole span from the
+  first held level (	exture.rs:1913), so k partial arrivals of one texture
+  count k x span. 71,386 "passed over unmapped" is a retry count, not textures:
+  ~400-500 placed-heap slots briefly away, each looked at ~150 times.
+- 43.7 GB in 13 min is **~56 MB/s**, far under the 96 MiB/frame staging budget.
+  Bandwidth is not the problem; the cost is the pass's CPU work per slot.
+- Real findable waste: several descriptor slots can share one host texture and
+  each re-stages and re-uploads it in the same pass (unstage at draw.rs:3656).
+  No counter sees this today.
+- Expected: 1-5 ms/frame if repeats are 20-50 %. Not the game-changer; do not
+  prioritise over the copy stage.
+- Cheapest measurement, no code: VICTORY_CARD_ACCOUNTING=1 and compare
+  (LISTED + AHEAD) - (SERVED[0]+SERVED[3]) per frame in the 5-second queue line;
+  then VICTORY_TEXTURE_SWEEP=0 to test eviction churn separately (that churn
+  shows in copystat "texture uploads recorded", not in HEAP_TEXTURES).
+
+### Finding: in-place (zero-copy) exists but is OFF by default
+place: Option<(ID3D12Heap, u64)> at shadow.rs:102-107, decided at shadow.rs:5419-5429
+(buffers) and 5756-5763 (windows outside buffers).
+- **Default is nothing placed.** VICTORY_INPLACE defaults to 0 (inplace.rs:65-90);
+  VICTORY_PORT_CONSTANTS defaults off (port.rs:75-79). With
+  VICTORY_PORT_CONSTANTS=1 the title's big 32-bit graphics-heap buffers go in
+  place; VICTORY_INPLACE=2 places private-memory buffers (except ig ones).
+- The heap is opened on a view **we** map of the same section
+  (OpenExistingHeapFromAddress1, inplace.rs:235-245), not on the title's views,
+  so the title stays free to remap its own.
+- When placed, shadow.rs:3424 (gpu_writes), 3474 (writing), 3592 (copy_back) and
+  4118 (update) all return early: no refresh, no snapshot, no compare, no copy-back.
+  The 174 MB constants/skinning span is the known target: "17 MB a frame in ~600
+  pieces" (port.rs:14-24).
+- **Limits:** cannot touch the title's own copies (a placed destination is refused
+  at host/place.rs:205 and falls back to CPU - can add work); textures and tiled
+  resources are not eligible; private-route pages are pinned with no VirtualFree
+  hook; incompatible with LATE_WAIT/relay.
+- **Risk to measure:** card copies took heavy passes from 42 ms to 0.19 ms
+  (shadow.rs:180-187). Placing that span trades CPU copy ms for PCIe reads - on a
+  card that is 46 % busy at high draws this may be free, or may not.
+- **Two zero-code experiments ready:** VICTORY_INPLACE_PROBE=1 prints, per live
+  buffer/window, the bytes eligible by kind (inplace.rs:1164-1200); then
+  VICTORY_PORT_CONSTANTS=1 in a 10-minute same-save run compared on copies … ms
+  … MB, card-idle and fps at matched draws. Expectation: 5-15 ms off the refresh
+  half of 24.6 ms, if the eligible span is the big one.
+
+### Finding: lazy upload is already the design; do not rebuild it
+- The 24.6 ms / 96.6 MB IS already demand-driven: Step::Refresh(copy,address,len)
+  per bound view, merged per submission (host.rs:2404-2431, 8218-8251), executed by
+  Shadow::update -> copy_stale, per page if taken == 0 || write > taken
+  (shadow.rs:4305). Bound ranges come from translation that happens anyway
+  (draw.rs:4482-4494, 5667-5674; descriptor/host.rs:4235-4331). So a page is
+  re-read only when a submission binds a covering interval and the journal says
+  it changed since.
+- Therefore the waste is **over-broad intervals**, not "dirty but unread" pages:
+  a root view has no size and is asked to the end of the buffer (draw.rs:1126-1131,
+  2183-2185), and a computed bindless index makes every view in the heap ready
+  (draw.rs:2386-2392). Shrinking those is where an order of magnitude lives, and
+  it is exactly what burned this codebase twice (shadow.rs:2431-2435 "the room
+  lost its indirect light and geometry exploded"; draw.rs:1285-1291 "ended runs").
+- The one genuinely unimplemented piece is the CPU-side -> card send
+  (host/send.rs:193-210): it ships ALL of Card::dirty with the next submission
+  whatever it binds. Ceiling is the VICTORY_SEND_OWN line (host.rs:3859-3866),
+  likely single-digit MB. A few percent, not a game-changer.
+- No mid-list laziness is possible: a list is closed and executed whole
+  (host.rs:5984-6040); deferring a take widens the undeclared-write window and
+  changes which flights must be waited for (host.rs:5676-5699).
+
+### Result: in-place (VICTORY_PORT_CONSTANTS=1) applied, and made it 2.5x worse
+First run of profile inplace (2026-11-28, 9 minutes, log riptide-20261128-185537).
+- **The port applied:** 1 region of the title's graphics memory in place (185 MB),
+  1 buffer placed; per frame on the CPU 17,131 fills read out of it (6.7 MB).
+- **The CPU half worked:** copies **96.6 -> 46.6 MB**, preparing **37 -> 27 ms**.
+- **The GPU half failed:** "the submitting thread stood waiting for the card"
+  **1-3 ms -> 87-90 ms**; the card **46 % -> 88-92 % busy**; fps at 6k+ draws
+  **18.9 -> 7.6**, at 9k+ **~14 -> 7.1**. No crash, no VRAM warning.
+- **Cause:** the GPU reads the placed 185 MB heap out of host memory over PCIe on
+  every draw. It is latency, not bandwidth: 17 MB a frame of reads would be under
+  1 ms at PCIe bandwidth.
+- **The code already said so** (shadow.rs:5416-5418): "Not the big ones cards
+  puts in the card's memory: those are read too often to stay in the PC's."
+- **Verdict: never use VICTORY_PORT_CONSTANTS on this machine.** Keep the profile
+  for the record; it is not a candidate.
+- **What it proved:** ~50 MB a frame of copies are removable for ~10 ms of prepare,
+  **if the GPU keeps reading its own memory**. That is the shape to chase, not a
+  host-memory heap.
+- **Next:** VICTORY_WC_BAR=1 (profile wcbar) - write-combined copies move to
+  card memory the CPU maps (D3D12_HEAP_TYPE_GPU_UPLOAD, shadow.rs:2402-2412,
+  5430-5452): the CPU writes straight into VRAM over the bus and the GPU reads
+  local memory. That is the best of both, and it is zero code.
+
+### Result: the two-sided ring is not worth building (measurement, 2026-11-28)
+Instrumented VICTORY_WC_PROBE=1 (profile wcprobe, normal visuals) to split the
+write-combined refresh bytes by whether a descriptor cached across frames names
+the copy. 376 one-second lines over a normal session:
+- **free (no cached descriptor names it): median 0.00 MB, max 0.20 MB** - a second
+  side would almost never avoid descriptor work. Essentially every write-combined
+  buffer that churns is named by a view-heap slot or the by-address directory.
+- named: dominates. (The absolute magnitude is unreliable: update() is entered per
+  list and the print divides by frames, so it double counts; the RATIO is what the
+  probe was for and it is decisive.)
+- Consequence: a fence-gated ring is still possible but needs the reverse index and
+  deferred descriptor rewrites - the bug class that already cost this project three
+  device losses - for an uncertain slice. **Decision: do not build it.**
+
+### Why wcbar was fast, and why that is not recoverable
+Same-draw comparison of the normal build in the same session:
+- normal: 6k+ 20.7 fps, copies 57.4 MB/frame
+- wcbar:   6k+ 25.4 fps, copies 51.4 MB/frame
+So only ~6 MB/frame of the copy volume disappeared, yet the frame lost ~16 ms.
+**The speed came from skipping the write-back of shader writes on those copies,
+not from avoiding the copy** (gpu_writes returns early for mapped write-combined
+copies, so no snapshot, no compare, no fetch). That is exactly the trade that
+produced the flashing lights and the deformed face: the title reads those bytes
+back. The 16 ms was the price of correctness, not waste.
+- Also kills the idea of moving the CPU side into VRAM + copying back to front:
+  that keeps the copy and adds PCIe writes, so it can only be slower.
+
+### Ecosystem check (2026-11-29): we are at parity; upstream is ahead of our base, not of us
+Upstream eadmet3xt-lab/foxhound docs/findings.md (RTX 4070 SUPER 12 GB, 2026-11-28) says:
+heavy scenes 6,000-10,000 draws: **submitting thread 32-37 ms a frame, 18-25 fps**. We measure
+18.9-20.7 at 6-9k. So we are at the same wall as upstream's own reference PC, and no public
+build is materially better on comparable hardware.
+- **Both of our structural rejections were already documented upstream, same causes:**
+  VICTORY_PORT_CONSTANTS=1 "moves the frame 34.3 -> 37.2 ms, card 98 % busy (it reads the
+  title's memory over the bus)"; VICTORY_WC_BAR=1 "flicker, broken faces". Our numbers are a
+  stronger instance of the same result. **Read docs/findings.md before testing a switch.**
+- **Also documented as not worth it:** mimalloc ("no change in frame time"), clippy perf lints,
+  list translation (its threads 90 % idle), VICTORY_GUARD_HOT alone, COPY_BESIDE,
+  DSTORAGE_WORKERS=8, ASYNC_SUBMIT off. Do not spend time on these.
+- **Evidence pointer:** upstream heavy-scene profile has "no single place left": refreshes ~30 %,
+  guards' lock ~10 %, write watch 8 %, driver/runtime ~25 %.
+- **oxhound v0.8 (4349ab56, 2026-11-28) postdates our base and carries fixes we do not have**,
+  e.g. "single-channel one-level textures uploaded by every list every frame: 21 % of the
+  submitting thread, frames 48-69 ms -> 2 %, 33-43 ms", plus a retired-object release fix
+  (533 ms of stalls -> ~100 ms) and the copy-path rewrite (6,300 -> 1,781 copies a frame).
+  Profile 08 (its own recommended settings, its own cache) exists to test it.
+- Consequence: the productive path is to **adopt v0.8 as the base** and re-apply our few small
+  changes, not to keep micro-tuning pre.5. Upstream's open worklist (split a submission over two
+  threads, ask for the next while this one is sent, view card buffers where fills copy them) is
+  the same wall and remains unshipped.
+
+### Result: foxhound v0.8 is the new base (2026-11-29)
+Tested v0.8 two ways, same save and route.
+- **v0.8 + its own 19-key settings: 7.9 fps at 6k+, 6.9 at 9k+, frames 144 ms. Worse than us.**
+  The line says why: "30.7 copying back 22.3 MB" (ours 1.2 MB - WC_NO_BACK=1 with the
+  1 MiB floor), textures 197.9 MB with 6,169 waiting (ours 26-43 MB), and none of
+  LEAVE_OUT, PASSES_HOT/TEXSPK_PASS_MS, TEXTURE_ROOM_PERCENT, ACTIVATE_RAYS,
+  PAGE_WRITES. Their launcher ships 19 keys; ours has ~40 tuned for 12 GB.
+  **Lesson: never compare a new build with different settings and call it the code.**
+- **v0.8 code + our measured set (08ours): the win.**
+  | draws | pre.5 + ours | v0.8 + ours |
+  |---|---|---|
+  | 3-6k | 26.7-29.8 | 29.9 |
+  | 6k+ | 18.9-20.7 | **24.8** |
+  | 9k+ | 14.2-15.4 | **20.8** |
+  | 12k+ | 12.8-13.6 | 16.6 |
+  188 steady samples, 0 VRAM warnings, 0 crashes, copy-back 1.1-1.3 MB, textures 1.1-1.8 ms.
+  The gain grows with draw count - the shape of a per-submission copy-path fix.
+- **Adopted:** profile est is now ictory-v08.exe with our measured set and v0.8's own
+  cache (prepared-v08ours.txt). pre5 keeps the old base as the fallback.
+  fetch tag 0.8 (4349ab56) - a direct child of our old base 7c53527.
+- Our own pre.5 changes (refresh fast path, ask_ahead trims, WC probe) are **not carried**:
+  none was proven, and they would need re-measuring on the new base. The probe did its job.
+- Rejected profiles are labelled REJECTED (inplace, wcbar, v08-with-their-defaults).
