@@ -106,6 +106,40 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+/// [`FAULTS`] and [`FAULTS_ALL`], as the run may raise them
+/// (`VICTORY_MEMORY_FAULTS=<per frame>[,<in all>]`).
+///
+/// The caps are there so a ray in a structure that is not right cannot take
+/// every page there is in the first seconds (run light-4). That was measured
+/// with a playable frame rate in mind. At parity the holes were being filled at
+/// almost exactly the rate they were made - 129.5 pages a frame against a cap of
+/// 128 - so they could never catch up, and the lost accesses showed as tiles of
+/// black or over-bright light that stayed for a frame or more.
+fn faults_caps() -> (usize, usize) {
+    static CAPS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let set = std::env::var("VICTORY_MEMORY_FAULTS").unwrap_or_default();
+        let mut parts = set.split(',').map(|t| t.trim().parse::<usize>().ok());
+        let a = parts.next().flatten().unwrap_or(FAULTS);
+        let b = parts.next().flatten().unwrap_or(FAULTS_ALL);
+        (a, b)
+    })
+}
+
+/// How far from a builder dispatch's written root view title memory is made
+/// ready ahead of it: [`BUILT`], as the run may raise it
+/// (`VICTORY_MEMORY_READY_MB`, in MiB).
+///
+/// A structure reached by a computed pointer beyond this is not there yet, and
+/// the access that needed it is lost. Structures lie packed between other data,
+/// so a bigger radius trades copies for fewer holes.
+fn built_radius() -> u64 {
+    static RADIUS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RADIUS.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_READY_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4) << 20
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -674,9 +708,10 @@ impl Memory {
             return;
         }
         pages.sort_unstable();
+        let (most, all) = faults_caps();
         let mut made = 0;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made < most && self.faulted < all && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
@@ -1002,7 +1037,7 @@ pub(crate) fn ready(
                     (built.1, built.2) = (frame, built.2 + 1);
                 }
                 let before = held(m);
-                m.ready(at, BUILT);
+                m.ready(at, built_radius());
                 came[1] += held(m).saturating_sub(before);
             }
         }
