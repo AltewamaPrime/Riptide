@@ -11242,6 +11242,7 @@ impl Meter {
                 }
             }
             crate::pool::log();
+        crate::pool::rt_log();
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
@@ -12280,7 +12281,15 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
 }
 
 /// An aliasing barrier for a texture whose piece a block gave before.
+static ALIASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Aliasing barriers made for pooled render targets since the start.
+pub(crate) fn aliases() -> u64 {
+    ALIASED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn alias(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    ALIASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::info!("a pooled render target gets its aliasing barrier (VICTORY_RT_POOL)");

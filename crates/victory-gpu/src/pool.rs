@@ -466,6 +466,8 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 static HELD: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the pieces render targets hold now.
 static RT_HELD: AtomicU64 = AtomicU64::new(0);
+/// Render-target pieces taken again from a block.
+static RT_REUSED: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of the texture blocks no texture holds and no piece lies resting
 /// in: the card's memory in use by us that new textures take first. Resting
@@ -507,6 +509,31 @@ pub(crate) fn log() {
         HOLES_USED[0].load(Ordering::Relaxed),
         HOLES_USED[1].load(Ordering::Relaxed),
         u8::from(holes_first()),
+    );
+}
+
+/// For the frame-rate line: the render-target blocks, what they hold and how
+/// many pieces were taken again, and the aliasing barriers made.
+pub(crate) fn rt_log() {
+    let (blocks, empty, free, resting) = {
+        let pool = lock(&RT_TEXTURES);
+        let size = pool.size();
+        let live: Vec<&Block<ID3D12Heap>> = pool.blocks.iter().flatten().collect();
+        (
+            live.len(),
+            live.iter().filter(|b| b.free.whole(size)).count(),
+            live.iter().map(|b| b.free.1).sum::<u64>(),
+            pool.resting.iter().map(|(_, p)| p.len).sum::<u64>(),
+        )
+    };
+    tracing::info!(
+        "render-target blocks: {blocks} of {} MB, {} MB held, {} MB free, {} MB resting, {empty} empty; {} pieces taken again; {} aliasing barriers (VICTORY_RT_POOL=1)",
+        texture_block() >> 20,
+        RT_HELD.load(Ordering::Relaxed) >> 20,
+        free >> 20,
+        resting >> 20,
+        RT_REUSED.load(Ordering::Relaxed),
+        crate::host::aliases(),
     );
 }
 
@@ -1018,7 +1045,12 @@ unsafe fn texture_in_with(
         (Ok(()), Some(made)) => {
             match kind {
                 Kind::Textures => { HELD.fetch_add(piece.len, Ordering::Relaxed); }
-                Kind::Rt => { RT_HELD.fetch_add(piece.len, Ordering::Relaxed); }
+                Kind::Rt => {
+                    RT_HELD.fetch_add(piece.len, Ordering::Relaxed);
+                    if again {
+                        RT_REUSED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 Kind::Pc => {}
             }
             give_back_with(&made, piece, kind);
