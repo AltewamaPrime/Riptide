@@ -940,3 +940,20 @@ Tooling lesson, again from a silent failure: `capture-window.ps1` returned its `
 lines as part of its return value, so a failed `BitBlt` read as success and four of twenty captures
 vanished without a word. It now writes progress with `Write-Host`, returns one boolean, and verifies
 the file exists after saving.
+
+## 2026-12-02 - tearing: the proof counter says the hazard never fired
+
+Seven minutes at the chair/Y-SIT spot, `windowproof` (`VICTORY_DOUBLE_WINDOW=0`), 62 frames
+captured. All 196 frame lines:
+
+```
+title buffers 0.0 refreshes 0.00 MB written under a flight that reads them, whose shaders may see
+them half written (the stretch); windows 21.0 refreshes 1.29 MB
+```
+
+No stretch on screen and the hazard the issue was opened on never occurred. That is the third
+independent negative (low VRAM alone; page path alone; this). #4 stays parked, not closed: the
+original sighting was real, but nobody has reproduced it and a fix we cannot name is a guess.
+
+Lesson for the record: the sighting never recorded **which profile** it happened on, which is why
+two of the three negatives are only negatives for a configuration.
