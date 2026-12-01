@@ -11312,6 +11312,7 @@ impl Meter {
                 }
             }
             crate::pool::log();
+            crate::texture::staging_races_line(frames);
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));

@@ -226,6 +226,22 @@ pub(crate) fn staging_races() -> [u64; 2] {
     [RING_STATS[0].swap(0, Relaxed), RING_STATS[1].swap(0, Relaxed)]
 }
 
+/// For the frame line: [`staging_races`] as per-frame rates and whether the
+/// ring is on. With the ring on, the first is non-zero while the second is
+/// zero: the detile wrote another slot than the one the copy reads.
+pub(crate) fn staging_races_line(frames: f64) {
+    if !proof() || frames <= 0.0 {
+        return;
+    }
+    let [while_copy, same_slot] = staging_races();
+    tracing::info!(
+        "staging ring (VICTORY_STAGING_PROOF, ring {}): {:.1} detiles a frame while an earlier copy may still read them, {:.2} of them a write of the very slot that copy reads",
+        if ring() { "on" } else { "off" },
+        while_copy as f64 / frames,
+        same_slot as f64 / frames,
+    );
+}
+
 /// The slots of a ring; a texture that changes every other submission has
 /// two in use of the three ([`ring`]).
 const RING_SLOTS: usize = 3;
