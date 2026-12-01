@@ -3593,6 +3593,8 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// With [`cross`]: the declared writes of the flights being landed, in order.
+    landing_back: Vec<Declared>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3609,6 +3611,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    landing_back: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4414,6 +4417,16 @@ fn relay_worker() {
                 if card_steps::stage() > 0 {
                     line.landing = card_steps::writers(&items);
                 }
+                if cross::on() {
+                    line.landing_back = items
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(flight) => Some(flight.back.iter().cloned()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                }
                 break Ok(items);
             }
         };
@@ -4640,6 +4653,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    cross::line_stats(frames);
     crate::port::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4657,6 +4671,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+// Victory: refreshes that cross a flight's writes through another copy, settled before their submission.
+mod cross;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -6199,11 +6215,13 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                landing_back,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
+            landing_back.clear();
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
@@ -7038,6 +7056,27 @@ impl Host {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
+        }
+        // Refreshes of title memory that a flight in the air writes through
+        // another copy: those bytes would come up as they were before the
+        // flight, and a draw of this submission would read them ([`cross`]).
+        // The flights are settled first, so the refresh reads title memory
+        // with their writes in it; counted as a wait for title memory read.
+        if behind && cross::on() {
+            let crossing = cross::find(runs);
+            if !crossing.is_empty() {
+                cross::STATS[0].fetch_add(crossing.len() as u64, Ordering::Relaxed);
+                cross::STATS[1].fetch_add(1, Ordering::Relaxed);
+                cross::STATS[2].fetch_add(cross::bytes(&crossing), Ordering::Relaxed);
+                let settling = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_READ);
+                settled += settling.elapsed();
+                // What they landed is title memory written: the asking is made
+                // again, as after any settle of the flights.
+                if crate::watch::once() {
+                    crate::watch::ask_once(&batch.ranges);
+                }
+            }
         }
         split.part(1);
         // What flights in the air may write.
