@@ -1448,8 +1448,6 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
-    /// Render targets already given their aliasing barrier in this recording.
-    aliased: Mutex<std::collections::HashSet<usize>>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>>,
@@ -5085,7 +5083,6 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
-                aliased: Mutex::default(),
                 twins: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 prelude,
@@ -7894,11 +7891,6 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
-    /// Whether `texture` has not yet had its aliasing barrier in this recording.
-    pub(crate) fn alias_once(&self, texture: &ID3D12Resource) -> bool {
-        self.aliased.lock().unwrap_or_else(|e| e.into_inner()).insert(texture.as_raw() as usize)
-    }
-
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -7916,7 +7908,6 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.aliased.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8388,13 +8379,28 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
+        // Placed render targets: an aliasing barrier before anything this
+        // list does with them, and a discard where one is first made
+        // (D3D12 requires a placed RT to be initialized before other use).
+        let mut rt_discard: Vec<ID3D12Resource> = Vec::new();
+        for (_, (_, _, copy)) in states.iter() {
+            if !crate::pool::rt_pooled(&copy.texture) {
+                continue;
+            }
+            if !copy.aliased.swap(true, Ordering::Relaxed) {
+                aliasing.push(crate::host::alias(&copy.texture));
+            }
+            if !copy.initialized.swap(true, Ordering::Relaxed) {
+                rt_discard.push(copy.texture.clone());
+            }
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = if copying.is_empty() { real } else { copying.get(key).copied().unwrap_or(real) };
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && aliasing.is_empty() && rt_discard.is_empty() {
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -8424,6 +8430,9 @@ impl HostList {
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
+                }
+                for texture in &rt_discard {
+                    list.DiscardResource(Some(texture), None);
                 }
                 list.Close()
             })

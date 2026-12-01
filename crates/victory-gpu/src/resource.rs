@@ -1284,6 +1284,10 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// A pooled render target has had its aliasing barrier.
+    pub(crate) aliased: std::sync::atomic::AtomicBool,
+    /// A pooled render target has had its first-use initialization.
+    pub(crate) initialized: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2777,6 +2781,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            aliased: Default::default(),
+            initialized: Default::default(),
         }
     }
 
@@ -2802,6 +2808,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            aliased: Default::default(),
+            initialized: Default::default(),
         }
     }
 }
