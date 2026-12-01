@@ -876,3 +876,37 @@ Our A/B protocol names a draw band and both runs failed it. What is missing is n
 *scene lock*: start from the same save, sample a fixed window (say the first 30 s after the world is
 drawn), and **refuse the comparison** when the two draw bands differ by more than 10 %. That is now
 the first item on the harness work list, ahead of any new metric.
+
+## 2026-12-02 - shards: contention gone, time barely moved, so the driver call is the cost
+
+A/B on the same binary (ictory-shards.exe), one variable (VICTORY_PLACED_SHARDS). Read per
+lookup, not per frame, because the two runs sat at different loads (5,483 vs 11,366-12,051 draws).
+
+```
+shard0  (1 map):  27,507 lookups, 1,991 contended (7.2 %), 4.68 ms in texture_at  -> 170 ns/lookup
+                  29,124 want_level asks, 49 contended (0.17 %), 1.45 ms        ->  50 ns/lookup
+shard16 (16 maps): 38,607 lookups,   282 contended (0.7 %), 4.23 ms in texture_at -> 110 ns/lookup
+                  40,225 want_level asks, 108 contended (0.27 %), 2.16 ms       ->  54 ns/lookup
+```
+
+**Contention fell nine-fold (7.2 % -> 0.7 %) and 35 % of the per-lookup cost went with it** - and the
+16-shard run had *more* lookups (38.6k against 27.5k), so it did more work with less waiting. That is
+the lock being real, and it is now measured rather than argued.
+
+But look at the absolute numbers: 	exture_at went from 4.68 ms to 4.23 ms a frame while handling
+40 % more lookups. Against a 100 ms frame that is a rounding error. So:
+
+- the placed map was a genuine serialization point **and it was never the wall**;
+- want_level is in play (level N calls, 0 left at the first check - so held_only() is true and
+  the second lock is taken every time) and costs 50 ns; contention there is negligible;
+- together they are ~220 ns of the **1.32 us a make costs**. The other ~1.1 us is
+  CreateShaderResourceView and the twin heap.
+
+Pre-registered decision, now taken: contention is ~0 and make has not moved, so **the driver call is
+the cost**. The next build is a global (texture, serial, base, first_shown, desc) -> descriptor cache
+that skips the call on a repeat, with a bounded size and the reference question answered explicitly
+(a cached descriptor must keep its copy alive, and that pins memory - the exact trade we measured as
+costing the render-target pool).
+
+Shards stay off by default: verified, not credited (under 15 % is noise by our own contract). They are
+kept because the cache work above sits on top of them.
