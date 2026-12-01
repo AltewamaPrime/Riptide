@@ -78,6 +78,20 @@ change under test):
 fewer than five usable frames is refused rather than quoted. A delta under 15 % is printed
 as noise.
 
+### Two ways a run lies, learned the hard way
+
+**An unfocused window is not a measurement.** A run whose window lost focus reports a pinned
+number (30.0 fps in the menu, 14.0 fps in the world) and a frame time three to five times the
+layer's own work. The harness cannot see the focus state, so check it: if `fps` and `draws/frame`
+are both suspiciously round, the number is a compositor throttle. The layer's own line —
+`draws a frame: N in T ms (prep ...)` — keeps reporting real work while the window is in the
+background, which is why a switch is judged on `prep`/`tables` when only that line is trustworthy.
+
+**Entering the world is a long tail, not a scene.** Loading and the first streaming pass produce
+minutes of 300–500 ms frames that look like gameplay frames (they carry thousands of draws). Use
+`-WarmupSeconds <n>` to drop the first *n* seconds of accepted frames; it is off by default so
+older comparisons stay reproducible. State in the label whether warm-up was applied.
+
 ## Reading a proof counter
 
 A fix is not credited because the bug stopped; it is credited because the counter
