@@ -2975,14 +2975,14 @@ fn note_rt(d: &ResourceDesc) {
     if !rt_stats_on() || d.flags & RT_TARGET == 0 {
         return;
     }
-    let bytes = (d.width as u64).saturating_mul(d.height as u64).saturating_mul(4);
+    let bytes = d.width.saturating_mul(d.height as u64).saturating_mul(4);
     let made = RT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let total = RT_STATS[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
     let mut sizes = RT_SIZES.lock().unwrap_or_else(|e| e.into_inner());
-    *sizes.entry((d.width as u64, d.height as u64, d.format as u64, d.flags as u64)).or_default() += 1;
-    if made == 1 || made % 1024 == 0 {
+    *sizes.entry((d.width, d.height as u64, d.format as u64, d.flags as u64)).or_default() += 1;
+    if made == 1 || made.is_multiple_of(1024) {
         let mut top: Vec<_> = sizes.iter().map(|(&key, &n)| (n, key)).collect();
-        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        top.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         top.truncate(5);
         tracing::info!(made, estimated_bytes = total, top = ?top, "render targets made (VICTORY_RT_STATS=1)");
     }

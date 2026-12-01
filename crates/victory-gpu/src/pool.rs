@@ -905,6 +905,7 @@ pub(crate) unsafe fn texture_pc(
 ///
 /// # Safety
 /// `desc` is a valid description.
+#[allow(clippy::too_many_arguments)]
 unsafe fn texture_in(
     pool: &'static Mutex<Pool<ID3D12Heap>>,
     heap_props: D3D12_HEAP_PROPERTIES,
@@ -948,6 +949,7 @@ pub(crate) unsafe fn texture_rt(
 ///
 /// # Safety
 /// `desc` is a valid description.
+#[allow(clippy::too_many_arguments)]
 unsafe fn texture_in_with(
     pool: &'static Mutex<Pool<ID3D12Heap>>,
     heap_props: D3D12_HEAP_PROPERTIES,

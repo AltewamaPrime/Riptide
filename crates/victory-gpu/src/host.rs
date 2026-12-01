@@ -12281,6 +12281,10 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
 
 /// An aliasing barrier for a texture whose piece a block gave before.
 pub(crate) fn alias(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("a pooled render target gets its aliasing barrier (VICTORY_RT_POOL)");
+    }
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
