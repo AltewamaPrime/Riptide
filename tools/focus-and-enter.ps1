@@ -148,6 +148,13 @@ for ($i = 0; $i -lt $Presses; $i++) {
         if (WorldDrawn) { Write-Output "WORLD REACHED (draws in the log)"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 0 }
     }
 }
+# The presses can land before the title has finished loading, and the world can
+# appear a minute later. One last wait before calling it a failure: an exit 4
+# that was really "loading" sends a maintainer to the keyboard for nothing.
+for ($s = 0; $s -lt 90; $s++) {
+    Start-Sleep -Seconds 1
+    if (WorldDrawn) { Write-Output "WORLD REACHED (draws in the log, after the presses)"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 0 }
+}
 Write-Output "STILL IN MENU after $Presses presses: do not report numbers from this run"
 if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }
 exit 4
