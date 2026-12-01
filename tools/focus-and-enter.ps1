@@ -6,8 +6,12 @@
 # Exit codes: 0 = world reached, 2 = no process, 3 = no window, 4 = still in the
 # menu after the presses, 5 = another run holds the lock.
 param(
-    [int]$Presses = 3,
+    [int]$Presses = 4,
     [int]$TimeoutSeconds = 180,
+    # The window is what takes the time on a cold build: the title compiles
+    # pipelines before it shows one, and a window that is not there yet is not
+    # a failed run. Separate budget, so waiting for the process cannot eat it.
+    [int]$WindowSeconds = 240,
     [switch]$Lock
 )
 
@@ -92,11 +96,21 @@ while (-not $p -and (Get-Date) -lt $deadline) {
 if (-not $p) { Write-Output "no victory/game process within $TimeoutSeconds s"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 2 }
 
 $h = [IntPtr]::Zero
-while ($h -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline) {
+# Its own deadline: a cold build shows no window for minutes, and that is not a
+# failure to report - it is the title compiling. The process deadline above
+# must not spend it.
+$windowDeadline = (Get-Date).AddSeconds($WindowSeconds)
+while ($h -eq [IntPtr]::Zero -and (Get-Date) -lt $windowDeadline) {
     $h = [FZ]::Best([uint32]$p.Id)
-    if ($h -eq [IntPtr]::Zero) { Start-Sleep -Seconds 1 }
+    if ($h -eq [IntPtr]::Zero) { Start-Sleep -Seconds 2 }
 }
-if ($h -eq [IntPtr]::Zero) { Write-Output "no visible window for $($p.ProcessName)"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 3 }
+if ($h -eq [IntPtr]::Zero) {
+    $compiling = (Get-ChildItem $logsDir -Filter 'riptide-*.log' -ErrorAction SilentlyContinue |
+        Where-Object { -not $before.ContainsKey($_.Name) } | Sort-Object LastWriteTime | Select-Object -Last 1 |
+        ForEach-Object { (Get-Content $_.FullName -Tail 40 -ErrorAction SilentlyContinue) -match 'shader translated' } | Where-Object { $_ } | Measure-Object).Count
+    Write-Output "no visible window for $($p.ProcessName) in $WindowSeconds s (still translating shaders: $compiling)"
+    if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 3
+}
 
 function WorldDrawn {
     $log = Get-ChildItem $logsDir -Filter 'riptide-*.log' -ErrorAction SilentlyContinue |
@@ -111,9 +125,17 @@ function WorldDrawn {
 }
 
 for ($i = 0; $i -lt $Presses; $i++) {
-    $fg = [FZ]::Force($h)
-    Write-Output "press round $($i + 1): foreground=$fg"
-    if (-not $fg) { Start-Sleep -Seconds 1; continue }
+    # A focus change can be refused (another window just took it); retry the
+    # ALT trick instead of spending a press round on a window we never had.
+    $fg = $false
+    for ($try = 0; $try -lt 6 -and -not $fg; $try++) {
+        if ($try -gt 0) { Start-Sleep -Seconds 2 }
+        $h = [FZ]::Best([uint32]$p.Id)
+        if ($h -eq [IntPtr]::Zero) { continue }
+        $fg = [FZ]::Force($h)
+    }
+    Write-Output "press round $($i + 1): foreground=$fg window=$h"
+    if (-not $fg) { continue }
     # The intro goes: Enter (start), then the "press A/Enter to play" prompt a
     # little later; a Space also dismisses it. Send all three before waiting.
     [FZ]::Tap(0x0D)
