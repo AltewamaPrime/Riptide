@@ -3299,6 +3299,9 @@ struct Sent {
     number: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// The host copies with one side this submission refreshes
+    /// ([`refreshed_reads`]), for the flights that come after it.
+    racy_reads: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
@@ -3554,6 +3557,10 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// The host copies with one side this flight's lists refresh: what its
+    /// shaders read in the PC's memory, for the submissions after it
+    /// ([`read_in_air`]).
+    racy_reads: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
@@ -3671,6 +3678,74 @@ fn flying() -> bool {
     let line = line();
     // (With the relay: also while flights are being landed.)
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
+}
+
+/// The copies `runs` refresh that a submission in the air may still read: a
+/// host copy with one side (not in the card's memory, not in place), each
+/// once, in the order they first come. Those are the bytes a refresh writes
+/// under a flight of the line: the ones [`crate::shadow::double_window`]
+/// gives a second side to, and the windows it leaves to wait.
+fn refreshed_reads(runs: &[&HostList]) -> Vec<std::sync::Arc<crate::shadow::Shadow>> {
+    let mut out: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+    let mut seen = std::collections::HashSet::<usize>::default();
+    for list in runs {
+        for step in &list.deferred().copies {
+            let Step::Refresh(shadow, ..) = step else {
+                continue;
+            };
+            if shadow.carded() || shadow.in_place() {
+                continue;
+            }
+            if seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                out.push(shadow.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Of `reads`, the copies a flight in `line` reads too: their addresses, in
+/// order. What a refresh of them would write under that flight.
+fn read_in_air(line: &Line, reads: &[std::sync::Arc<crate::shadow::Shadow>]) -> Vec<usize> {
+    let mut mine: Vec<usize> = reads.iter().map(|r| std::sync::Arc::as_ptr(r) as usize).collect();
+    mine.sort_unstable();
+    mine.dedup();
+    if mine.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for item in &line.line {
+        let Late::Run(flight) = item else {
+            continue;
+        };
+        for shadow in &flight.racy_reads {
+            let at = std::sync::Arc::as_ptr(shadow) as usize;
+            if mine.binary_search(&at).is_ok() && !out.contains(&at) {
+                out.push(at);
+            }
+        }
+    }
+    out
+}
+
+/// The copies of the submission being prepared whose refreshes write bytes a
+/// flight in the air reads ([`read_in_air`]): [`Batch::update`] counts the
+/// ones that really wrote something, the proof of the race
+/// [`crate::shadow::double_window`] mends. Empty at other times.
+static READS_IN_AIR: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+
+/// [`READS_IN_AIR`] is `copies` (addresses) for the refreshes that come.
+fn note_reads_in_air(mut copies: Vec<usize>) {
+    copies.sort_unstable();
+    copies.dedup();
+    *READS_IN_AIR.write().unwrap_or_else(|e| e.into_inner()) = copies;
+}
+
+/// Whether the copy at `at` is one whose refresh writes under a flight in the
+/// air ([`READS_IN_AIR`]).
+fn reads_in_air(at: usize) -> bool {
+    let copies = READS_IN_AIR.read().unwrap_or_else(|e| e.into_inner());
+    copies.binary_search(&at).is_ok()
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
@@ -4532,6 +4607,79 @@ impl RelayBack {
     }
 }
 
+/// For the frame-rate line: the proof of [`crate::shadow::double_window`], the
+/// refreshes that write a host copy a submission in the air reads, and what
+/// the switch does about them.
+///
+/// Said whenever the proof is kept (on unless `VICTORY_DOUBLE_WINDOW_PROOF=0`),
+/// zeros and all, so that a run says whether it fired; and whenever the switch
+/// is on. The first number is the counter the hypothesis is proved by: a
+/// refresh of a copy with one side that really wrote bytes while a flight of the
+/// line reads it. With `VICTORY_DOUBLE_WINDOW=1` it stays at 0 for the copies
+/// the switch covers, and what is left waits instead.
+fn double_window_line(frames: f64) {
+    if !late() {
+        return;
+    }
+    let on = crate::shadow::double_window();
+    if !on && !crate::shadow::double_window_proof() {
+        return;
+    }
+    let s: Vec<f64> = crate::shadow::double_window_stats().iter().map(|n| *n as f64 / frames).collect();
+    let mb = |v: f64| v / (1 << 20) as f64;
+    if on {
+        tracing::info!(
+            "host copies with one side refreshed while a submission in the air reads them, per frame (VICTORY_DOUBLE_WINDOW=1): \
+             title buffers, the switch's: {:.1} refreshes {:.2} MB written under a flight that reads them (VICTORY_DOUBLE_WINDOW_PROOF: \
+             they would be the stretch), {:.1} copies left to wait for their readers; {:.1} copies given a second side, {:.2} MB of the {} MB \
+             allowed ({} MB live), {} turned down by that cap; windows, which it does not cover: {:.1} refreshes {:.2} MB under a reader \
+             (VICTORY_WINDOWS_OWN gives them two sides)",
+            s[0],
+            mb(s[1]),
+            s[2],
+            s[3],
+            mb(s[4]),
+            crate::shadow::double_window_most_mb(),
+            mb(s[6]) as u64,
+            s[5],
+            s[7],
+            mb(s[8]),
+        );
+        if s[0] > 0.0 {
+            // (One line every frame would bury the log: the first few, then
+            // one every ten seconds at 60 fps.)
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed);
+            if n < 8 || n % 600 == 0 {
+                // The switch is on and a title buffer with one side was still
+                // written under a flight: one it does not cover (over its caps).
+                tracing::warn!(
+                    "a host copy with one side was refreshed while a submission in the air reads it, with VICTORY_DOUBLE_WINDOW=1: \
+                     {:.1} a frame, {:.2} MB. The switch covers copies of at most {} MB each while at most {} MB are in use; it does not \
+                     touch copies in place, copies in the card's memory or windows",
+                    s[0],
+                    mb(s[1]),
+                    crate::shadow::double_window_each_mb(),
+                    crate::shadow::double_window_most_mb(),
+                );
+            }
+        }
+    } else {
+        tracing::info!(
+            "host copies with one side refreshed while a submission in the air reads them, per frame (the proof of \
+             VICTORY_DOUBLE_WINDOW; VICTORY_DOUBLE_WINDOW_PROOF=0 silences it): title buffers {:.1} refreshes {:.2} MB written under a \
+             flight that reads them, whose shaders may see them half written (the stretch); windows {:.1} refreshes {:.2} MB. \
+             VICTORY_DOUBLE_WINDOW=1 gives title buffers of at most {} MB each a second side, up to {} MB",
+            s[0],
+            mb(s[1]),
+            s[7],
+            mb(s[8]),
+            crate::shadow::double_window_each_mb(),
+            crate::shadow::double_window_most_mb(),
+        );
+    }
+}
+
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
@@ -4640,6 +4788,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    double_window_line(frames);
     crate::port::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -5281,9 +5430,11 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
-        // (Of a copy with a declared range here, that says it.)
+        // (Of a copy with a declared range here, that says it.) Copies with
+        // two sides in the PC's memory take the CPU's compare: no "before" on
+        // the card is made for them.
         let looked: Vec<crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
+            picked.looked.iter().filter(|l| l.0.carded() && !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
         let sent_as = match order {
             Some(order) => {
                 *order += 1;
@@ -6446,6 +6597,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                racy_reads: sent.racy_reads,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -6510,6 +6662,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                racy_reads: sent.racy_reads,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -7040,6 +7193,52 @@ impl Host {
             settled += settling.elapsed();
         }
         split.part(1);
+        // Where a refresh would write bytes a submission in the air still
+        // reads, the copy has one side. Counted ([`crate::shadow::double_window`]'s
+        // proof) and, with the switch on, waited for: the flights that read
+        // them land first, so the refresh reads title memory with their writes
+        // in it and writes no copy under them.
+        let racy_reads = if late && (crate::shadow::double_window() || crate::shadow::double_window_proof()) {
+            refreshed_reads(runs)
+        } else {
+            Vec::new()
+        };
+        note_reads_in_air(Vec::new());
+        if late && !racy_reads.is_empty() {
+            // The title buffers among them: what the switch covers, and the
+            // only copies it waits for. Windows are left as they were (they
+            // are refreshed by nearly every submission and read by the one
+            // before it: a wait for each would keep the card idling behind the
+            // submitting thread); `VICTORY_WINDOWS_OWN` gives them two sides.
+            let buffers: Vec<std::sync::Arc<crate::shadow::Shadow>> =
+                racy_reads.iter().filter(|s| !s.is_window()).cloned().collect();
+            let waiting = if crate::shadow::double_window() && !buffers.is_empty() {
+                read_in_air(&line(), &buffers).len()
+            } else {
+                0
+            };
+            if waiting > 0 {
+                let settling = std::time::Instant::now();
+                if relay() {
+                    // Only until the flights that read these copies have
+                    // landed, not until the card has run everything.
+                    relay_wait(WHY_READ, |line| read_in_air(line, &buffers).is_empty());
+                } else {
+                    self.settle(&mut submitted, WHY_READ);
+                }
+                settled += settling.elapsed();
+                crate::shadow::waited_for_readers(waiting);
+                // What they landed is title memory written: ask again.
+                crate::watch::ask_once(&batch.ranges);
+            }
+            // What is still written under a reader: with the switch, the
+            // windows' copies; without it, every copy with one side. Counted
+            // by [`Batch::update`] as the refreshes really write them.
+            let readers = read_in_air(&line(), &racy_reads);
+            if !readers.is_empty() {
+                note_reads_in_air(readers);
+            }
+        }
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
@@ -7145,6 +7344,7 @@ impl Host {
                 number: this_submission,
                 card: None,
                 back,
+                racy_reads,
                 own,
                 texture_back_ranges,
                 writes,
@@ -7227,6 +7427,7 @@ impl Host {
                 number: this_submission,
                 card,
                 back,
+                racy_reads,
                 own,
                 texture_back_ranges,
                 writes,
@@ -9937,7 +10138,15 @@ impl Batch {
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
+        // The proof (`VICTORY_DOUBLE_WINDOW_PROOF`): the copy is one a flight
+        // in the air reads, and its one side is written under it. Windows are
+        // counted apart: the switch does not cover them.
+        let proof = reads_in_air(std::ptr::from_ref(shadow) as usize);
+        let window = shadow.is_window();
         let copied = shadow.update(from, to - from);
+        if proof && copied > 0 {
+            crate::shadow::refreshed_under_reader(copied, window);
+        }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -13413,3 +13622,80 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+#[cfg(test)]
+mod double_window_tests {
+    use super::{Declared, Flight, Late, Line, note_reads_in_air, read_in_air, reads_in_air};
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+
+    /// A flight of the line that reads `reads` (nothing else).
+    fn flight(number: u64, reads: Vec<Arc<Shadow>>) -> Late {
+        Late::Run(Flight {
+            number,
+            fence: number,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::<Declared>::new(),
+            racy_reads: reads,
+            own: None,
+            texture_back_ranges: Vec::new(),
+        })
+    }
+
+    fn line(flights: Vec<Late>) -> Line {
+        Line {
+            line: flights,
+            written: Vec::new(),
+            lists: 1,
+            target: 1,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+            landing: Vec::new(),
+        }
+    }
+
+    fn copy() -> Arc<Shadow> {
+        let mut data = vec![0u8; 4096];
+        Shadow::unbacked(data.as_mut_ptr() as u64, data.as_mut_ptr(), 4096, false)
+    }
+
+    /// A copy this submission refreshes is "read in the air" when a flight of
+    /// the line reads it too, and not otherwise: the proof counts no more and
+    /// no less than that.
+    #[test]
+    fn a_copy_is_read_in_the_air_when_a_flight_of_the_line_reads_it() {
+        let (a, b, c) = (copy(), copy(), copy());
+        let at = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
+        let reads = vec![a.clone(), b.clone()];
+
+        // Nothing in the air: nothing to write under.
+        assert!(read_in_air(&line(Vec::new()), &reads).is_empty());
+
+        // Two flights, one reading `a`, one `b`: each found once.
+        let flying = line(vec![flight(1, vec![a.clone()]), flight(2, vec![b.clone(), b.clone()])]);
+        assert_eq!(read_in_air(&flying, &reads), vec![at(&a), at(&b)]);
+        assert_eq!(read_in_air(&flying, &[a.clone()]), vec![at(&a)]);
+        assert!(read_in_air(&flying, &[c]).is_empty(), "a copy no flight reads");
+
+        // A flight that already landed is not in the line: its reads are done.
+        assert!(read_in_air(&line(Vec::new()), &[a]).is_empty());
+    }
+
+    /// The counter's set, as `Batch::update` asks it: the copies are sorted
+    /// and deduplicated, so the search answers for each.
+    #[test]
+    fn the_counter_asks_by_copy() {
+        let (a, b) = (copy(), copy());
+        let (at_a, at_b) = (Arc::as_ptr(&a) as usize, Arc::as_ptr(&b) as usize);
+        note_reads_in_air(vec![at_b, at_a, at_b]);
+        assert!(reads_in_air(at_a) && reads_in_air(at_b));
+        note_reads_in_air(vec![at_a]);
+        assert!(reads_in_air(at_a) && !reads_in_air(at_b));
+        note_reads_in_air(Vec::new());
+        assert!(!reads_in_air(at_a));
+    }
+}
