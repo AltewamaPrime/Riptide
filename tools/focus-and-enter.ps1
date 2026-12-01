@@ -79,6 +79,10 @@ public static class FZ {
 }
 '@
 
+$logsDir = Join-Path $env:LOCALAPPDATA 'victory\logs'
+# Logs that already exist before the launch must not count as this run's.
+$before = @{}
+Get-ChildItem $logsDir -Filter 'riptide-*.log' -ErrorAction SilentlyContinue | ForEach-Object { $before[$_.Name] = $true }
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
 $p = $null
 while (-not $p -and (Get-Date) -lt $deadline) {
@@ -95,7 +99,8 @@ while ($h -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline) {
 if ($h -eq [IntPtr]::Zero) { Write-Output "no visible window for $($p.ProcessName)"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 3 }
 
 function WorldDrawn {
-    $log = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'victory\logs') -Filter 'riptide-*.log' -ErrorAction SilentlyContinue |
+    $log = Get-ChildItem $logsDir -Filter 'riptide-*.log' -ErrorAction SilentlyContinue |
+        Where-Object { -not $before.ContainsKey($_.Name) } |
         Sort-Object LastWriteTime | Select-Object -Last 1
     if (-not $log) { return $false }
     $tail = Get-Content $log.FullName -Tail 80 -ErrorAction SilentlyContinue
