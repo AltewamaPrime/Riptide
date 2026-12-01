@@ -11,6 +11,12 @@ stalls at scene cuts.
 > [Releases](https://github.com/readmet3xt-lab/foxhound/releases); bundles elsewhere that include game files are
 > not ours. See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
 
+> **This is Riptide**, the working fork of foxhound. Upstream's features are all here; on top of them
+> we measure one switch at a time and publish the result either way. **[PROGRESS.md](PROGRESS.md)**
+> is the scoreboard — current fps, what we adopted, and every idea we tried and rejected with its
+> numbers — and [docs/riptide-journal.md](docs/riptide-journal.md) is the append-only record.
+> If you want to know why a change was not merged, the number is there.
+
 ## Quick start: the ready-made program
 
 No tools, no build, no AI assistant. You need your own copy of the title and about 10 minutes.
