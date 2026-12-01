@@ -44,15 +44,23 @@ card is idle.
 Each item states how it will be accepted. A change is not "done" until its counter
 or its measurement says so.
 
-### 1. Lamp / light-atlas instrumentation (open)
+### 1. Lamp / light-atlas — **fixed** by folding the cluster program (2026-12-01)
 
-Interior lamps read too bright and some areas too dark. Two candidate causes:
-whether the light-atlas programs are folded (they must run as local waves), and
-whether the cluster-light programs take an approximate form.
+Interior lamps read too bright and some areas too dark. The forms tool answered the
+question offline: with `VICTORY_WAVE_FOLDED=1`, the two light-atlas programs and both
+shadow-mask programs are already exact, and the **only approximate program in the set was
+`CS_ClusterLightsWorldSpace`** — folding was attempted, refused at one instruction (a lane
+mask read as data), and the program fell back to `local-waves (APPROXIMATE)`.
 
-**Accept:** a log line that says, for these programs, which lowering form was
-chosen. No fix before that line exists.
-Files: `crates/victory-shader/src/fold.rs`, `emit/mod.rs`.
+`VICTORY_FOLD_APPROXIMATE=1` gives the folded program the options it lacked (no early-outs,
+no skips, lane-mask branches wave-wide) and only after the plain fold refuses. Offline it
+flips exactly that one program; across all 5,580 shaders nothing else changes and none is
+dropped. **Confirmed in game: the lights look better.**
+
+The program is ~2× ALU and runs every frame; watch the indoor frame. Escape hatch:
+`VICTORY_WAVE_FOLDED_SKIP=CS_ClusterLightsWorldSpace`, no rebuild.
+Branch `parity/fold-approx` (`5b85664`); switch default off until the indoor cost is
+measured across more scenes.
 
 ### 2. Descriptor-slot marks (implemented, measured, no gain — closed)
 

@@ -606,3 +606,21 @@ whole chain. Guard: print the resolved profile (-Show) before every test.
   comparison, not that call. The next CPU target is the watch ask itself, and the
   refresh path's ~5,200 of ~6,700 flushes that are "known to copy nothing".
 - **Status**: branch kept, switch off by default, issue closed with the numbers.
+
+### Lamps: the cluster-light program was the only approximate one (2026-12-01)
+- **Symptom**: interior lamps too bright, some areas too dark.
+- **Cause**: CS_ClusterLightsWorldSpace (d3e5b737ea7cc150) was lowered as
+  local-waves (APPROXIMATE: every mask and lane read per host wave), so a cell could get
+  the wrong light list. The atlas and both shadow masks were already exact (folded); the
+  program is approximate because it lowers through the local-waves path rather than being
+  stuck, and the plain fold refused at one instruction: "a lane mask holding lanes
+  elsewhere read as data is not supported".
+- **Fix**: VICTORY_FOLD_APPROXIMATE=1 retries the fold with the options that program
+  needed (no early-outs, no skips, lane-mask branches wave-wide), only after the plain fold
+  refuses. Offline: exactly one program's emitted code changes (76e5aa1c -> 32958b19), all
+  5,580 shaders still translate, none dropped; it validates and builds a host pipeline.
+- **Result**: user, in game: "lights look better yes".
+- **Cost**: ~2x ALU on a per-frame program; indoor frame is the place to watch.
+  VICTORY_WAVE_FOLDED_SKIP=CS_ClusterLightsWorldSpace reverts without a rebuild.
+- **Technique worth keeping**: the forms tool (parity/forms, VICTORY_FORMS) answers
+  "which lowering did this program get" offline, with no game run and no re-warm.
