@@ -515,6 +515,9 @@ pub(crate) fn log() {
 /// For the frame-rate line: the render-target blocks, what they hold and how
 /// many pieces were taken again, and the aliasing barriers made.
 pub(crate) fn rt_log() {
+    if !rt_on() {
+        return;
+    }
     let (blocks, empty, free, resting) = {
         let pool = lock(&RT_TEXTURES);
         let size = pool.size();
