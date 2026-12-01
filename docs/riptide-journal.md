@@ -777,3 +777,36 @@ hottest path and the most likely home of the 8.2 us, given `readable` is only 0.
 Being built now: instrumentation (acquisitions, contentions, time held) plus a sharded map behind
 `VICTORY_PLACED_SHARDS` (default 0 = today). Falsifiable: if contentions are near zero, the lock is
 not the cost and the shard is not credited.
+
+## 2026-12-02 - inside the 8.2 us: make, not the cache hit
+
+Split run (`victory-viewsplit`, diag, 1440p RT, 5,659 draws, 9,202 table misses, 58,582 records):
+
+```
+draws a frame: 5659 in 121.1 ms (prep 118.3, tables 100.7: slot 0.53,
+  views 11.37: resolve 0.67, hit 1.60, make 4.10, rest 5.00; words 1.30, hash 0.50, other 4.10)
+table misses a frame: 9202 tables, 58582 records: constants 11857, buffers 2217,
+  textures 2934 (static 2414), placed 41359, other 215;
+  of the records, 29458 found their view already made by this list, 16713 made it
+```
+
+Read per event, not per draw: 29,458 hits at 1.60 us a draw is **0.28 us a hit**; 16,713 makes at
+4.10 is **1.32 us a make**. So the cost is not the hit rate (64 % hit), it is **the make** - 36 % of
+the record volume but three quarters of the per-record cost.
+
+`resolve` is 0.67 us, so the `VIEWS` read lock is not the problem on this path. `rest` (5.00) is
+inflated by the census forcing a `View` clone for every record, so it is not read as a real cost;
+the three named parts are.
+
+This agrees with the lock lead from the write-through assessment: `make` is where `texture_at`
+(the one global placed map), `want_level` (each resource's `made` mutex) and the driver's
+`CreateShaderResourceView` all run. A make that costs 1.3 us is a driver call with two locks in
+front of it.
+
+Also worth noting for the record: baseline `views` is 8.2 us and this build reads 11.4 with the
+timers on - the split inflates the bucket by about 40 %, as its builder warned. Shares are what is
+read from it, not absolutes.
+
+Next: the shard build (`VICTORY_PLACED_SHARDS`) and the constants-once memo. If sharding moves
+`make`, the lock was the cost; if it does not, the driver call is, and the answer is a global
+(texture, desc) -> descriptor cache rather than more per-list work.
