@@ -1448,6 +1448,8 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// Render targets already given their aliasing barrier in this recording.
+    aliased: Mutex<std::collections::HashSet<usize>>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>>,
@@ -5083,6 +5085,7 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                aliased: Mutex::default(),
                 twins: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 prelude,
@@ -7891,6 +7894,13 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
+    /// Whether `texture` has not yet had its aliasing barrier in this recording.
+    pub(crate) fn alias_once(&self, texture: &ID3D12Resource) -> bool {
+        self.aliased.lock().unwrap_or_else(|e| e.into_inner()).insert(texture.as_raw() as usize)
+    }
+
+    /// Only after the list's last submission finished (every one is waited
+    /// for).
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
@@ -7906,6 +7916,7 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.aliased.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12266,6 +12277,20 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// An aliasing barrier for a texture whose piece a block gave before.
+pub(crate) fn alias(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
 }
 
 pub(crate) fn transition(

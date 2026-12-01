@@ -3058,6 +3058,15 @@ fn host_texture_as(
         }
         value
     });
+    if !reserved && crate::pool::rt_on() && d.flags & TARGET != 0 && d.sample_count <= 1 {
+        let initial = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+        let clear: *const windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_VALUE =
+            clear_value.as_ref().map_or(std::ptr::null(), |v| std::ptr::from_ref(v).cast());
+        if let Some(t) = unsafe { crate::pool::texture_rt(&host.device, (&raw const d).cast(), initial, clear) } {
+            crate::host::name(&t, || format!("render target {}x{} f{} in a block (VICTORY_RT_POOL=1)", d.width, d.height, d.format));
+            return Some(t);
+        }
+    }
     // In the PC's memory ([`in_pc`]): a texture the title fills that only
     // shaders read, with no memory given level by level.
     let pc = IN_PC.get() && !reserved && fills(desc) && clear_value.is_none() && d.flags & PC_FLAGS == 0;

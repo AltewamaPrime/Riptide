@@ -82,6 +82,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    if let Ok(mut pool) = RT_TEXTURES.try_lock() {
+        pool.reclaim(tick, limit, true);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
@@ -123,6 +126,13 @@ fn now() -> u64 {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Whether render targets are cut from blocks of their own, with a placed
+/// resource and an aliasing barrier (`VICTORY_RT_POOL=1`; off by default).
+pub(crate) fn rt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_POOL").is_some_and(|v| v == "1"))
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
@@ -444,6 +454,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, 0));
+static RT_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, 0));
 static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, PC_BLOCK));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, BLOCK));
 
@@ -453,6 +464,8 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the pieces render targets hold now.
+static RT_HELD: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of the texture blocks no texture holds and no piece lies resting
 /// in: the card's memory in use by us that new textures take first. Resting
@@ -551,7 +564,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
-    pc: bool,
+    kind: Kind,
 }
 
 struct Methods([*const (); 3]);
@@ -588,11 +601,16 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            if gone.pc {
-                lock(&PC_TEXTURES).give(gone.piece, now());
-            } else {
-                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-                lock(&TEXTURES).give(gone.piece, now());
+            match gone.kind {
+                Kind::Pc => lock(&PC_TEXTURES).give(gone.piece, now()),
+                Kind::Textures => {
+                    HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                    lock(&TEXTURES).give(gone.piece, now());
+                }
+                Kind::Rt => {
+                    RT_HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                    lock(&RT_TEXTURES).give(gone.piece, now());
+                }
             }
         }
         left
@@ -763,6 +781,8 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 
 /// The private data of a texture cut from a block ([`give_back_with`]).
 const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+/// The private data of a texture cut from a render-target block.
+const RT_KEY: GUID = GUID::from_u128(0x2b8d3a41_9c17_4e52_b0a6_5e7f1d9c3a24);
 
 /// Whether `texture` was cut from a block (a placed resource), not an
 /// allocation of its own: only those may get an aliasing barrier.
@@ -772,9 +792,30 @@ pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
 }
 
+/// Whether `texture` was cut from a render-target block.
+pub(crate) fn rt_pooled(texture: &ID3D12Resource) -> bool {
+    let mut size = size_of::<u32>() as u32;
+    let mut value = 0u32;
+    // SAFETY: a query of our own private data, written only when present.
+    unsafe { texture.GetPrivateData(&RT_KEY, &mut size, Some((&raw mut value).cast())).is_ok() && value == 1 }
+}
+
+/// Which pool a piece came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Textures,
+    Pc,
+    Rt,
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, pc: bool) {
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pc }));
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, kind: Kind) {
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, kind }));
+    if kind == Kind::Rt {
+        let one = 1u32;
+        // SAFETY: our own private data, four bytes.
+        unsafe { let _ = texture.SetPrivateData(&RT_KEY, size_of::<u32>() as u32, Some((&raw const one).cast())); }
+    }
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -799,7 +840,7 @@ pub(crate) unsafe fn texture(
 ) -> Option<ID3D12Resource> {
     let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     // SAFETY: caller's contract.
-    unsafe { texture_in(&TEXTURES, heap_props, false, device, desc, state) }
+    unsafe { texture_in(&TEXTURES, heap_props, Kind::Textures, device, desc, state, std::ptr::null(), D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES) }
 }
 
 /// Like [`texture`], but only in free space of blocks already made: no
@@ -816,7 +857,7 @@ pub(crate) unsafe fn texture_in_holes(
 ) -> Option<ID3D12Resource> {
     let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     // SAFETY: caller's contract.
-    let made = unsafe { texture_in_with(&TEXTURES, heap_props, false, false, device, desc, state) };
+    let made = unsafe { texture_in_with(&TEXTURES, heap_props, Kind::Textures, false, device, desc, state, std::ptr::null(), D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES) };
     HOLES_USED[usize::from(made.is_none())].fetch_add(1, Ordering::Relaxed);
     made
 }
@@ -857,7 +898,7 @@ pub(crate) unsafe fn texture_pc(
         ..Default::default()
     };
     // SAFETY: caller's contract.
-    unsafe { texture_in(&PC_TEXTURES, heap_props, true, device, desc, state) }
+    unsafe { texture_in(&PC_TEXTURES, heap_props, Kind::Pc, device, desc, state, std::ptr::null(), D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES) }
 }
 
 /// Allocates a placed texture from `pool` using `heap_props`.
@@ -867,13 +908,40 @@ pub(crate) unsafe fn texture_pc(
 unsafe fn texture_in(
     pool: &'static Mutex<Pool<ID3D12Heap>>,
     heap_props: D3D12_HEAP_PROPERTIES,
-    pc: bool,
+    kind: Kind,
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    heap_flags: D3D12_HEAP_FLAGS,
 ) -> Option<ID3D12Resource> {
     // SAFETY: caller's contract.
-    unsafe { texture_in_with(pool, heap_props, pc, true, device, desc, state) }
+    unsafe { texture_in_with(pool, heap_props, kind, true, device, desc, state, clear, heap_flags) }
+}
+
+/// A render target of `desc` in a block of render-target texture memory, with
+/// `clear` as its optimized clear value; `None`: not pooled, or the host
+/// refused. `VICTORY_RT_POOL=1`.
+///
+/// # Safety
+/// `desc` and `clear` are valid.
+pub(crate) unsafe fn texture_rt(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+) -> Option<ID3D12Resource> {
+    if !rt_on() {
+        return None;
+    }
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    // SAFETY: caller's contract.
+    let made = unsafe { texture_in_with(&RT_TEXTURES, heap_props, Kind::Rt, true, device, desc, state, clear, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES) };
+    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if made.is_some() && !FIRST.swap(true, Ordering::Relaxed) {
+        tracing::info!("render targets are cut from blocks (VICTORY_RT_POOL=1)");
+    }
+    made
 }
 
 /// [`texture_in`]; `grow`: a block may be made when none has a place.
@@ -883,15 +951,18 @@ unsafe fn texture_in(
 unsafe fn texture_in_with(
     pool: &'static Mutex<Pool<ID3D12Heap>>,
     heap_props: D3D12_HEAP_PROPERTIES,
-    pc: bool,
+    kind: Kind,
     grow: bool,
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    heap_flags: D3D12_HEAP_FLAGS,
 ) -> Option<ID3D12Resource> {
-    if !on() {
+    if !on() && kind != Kind::Rt {
         return None;
     }
+    let pc = kind == Kind::Pc;
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
     // each otherwise.
@@ -921,7 +992,7 @@ unsafe fn texture_in_with(
             SizeInBytes: block_size,
             Properties: heap_props,
             Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            Flags: heap_flags | crate::host::not_resident(),
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -940,13 +1011,15 @@ unsafe fn texture_in_with(
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
-    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, (!clear.is_null()).then_some(clear), &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            if !pc {
-                HELD.fetch_add(piece.len, Ordering::Relaxed);
+            match kind {
+                Kind::Textures => { HELD.fetch_add(piece.len, Ordering::Relaxed); }
+                Kind::Rt => { RT_HELD.fetch_add(piece.len, Ordering::Relaxed); }
+                Kind::Pc => {}
             }
-            give_back_with(&made, piece, pc);
+            give_back_with(&made, piece, kind);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {

@@ -868,6 +868,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
+        // A render target cut from a block may lie where another did: an
+        // aliasing barrier before the first thing this list does with it.
+        let mut aliases: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER> = Vec::new();
+        for b in barriers {
+            if b.first.is_null() {
+                continue;
+            }
+            if let Some(texture) = crate::resource::host_resource(b.first)
+                && crate::pool::rt_pooled(texture)
+                && list.alias_once(texture)
+            {
+                aliases.push(crate::host::alias(texture));
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -877,19 +891,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        if !host.is_empty() {
+        if !host.is_empty() || !aliases.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
             // released through this slice.
-            let host = unsafe {
+            let translated = unsafe {
                 std::slice::from_raw_parts(
                     host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
                     host.len(),
                 )
             };
+            aliases.extend_from_slice(translated);
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { list.list.ResourceBarrier(&aliases) };
         }
     }
     0
@@ -919,6 +934,10 @@ fn ensure_transition(
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = transition {
+        if crate::pool::rt_pooled(texture) && list.alias_once(texture) {
+            // SAFETY: an open list and a live texture.
+            unsafe { list.list.ResourceBarrier(&[crate::host::alias(texture)]) };
+        }
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
