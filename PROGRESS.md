@@ -8,6 +8,21 @@ tried and rejected — with numbers, so nobody repeats the work.
 **Snapshot: 2026-12-02.** RTX 5070 12 GB, Windows 11 26200, driver 621.40, 1080p output,
 **1440p internal**, the title's own ray tracing on.
 
+## Latest
+
+- **2026-12-02** — the submission path, measured and split. 81 % of per-draw time is descriptor
+  tables; per draw that is 13.9 µs, of which **view resolution is 8.2 µs** and `readable` only 0.6.
+  A census of the misses: **placed views 71 %**, constants 20 %, textures 5 %, buffers 3.6 %.
+  Two caches were built and both are dead ends — cross-list reuse found **0–1 tables a frame**, and
+  a placed-word cache targets 0.69 µs of the 13.9. The next step is a design decision, not a
+  switch. ([journal](docs/riptide-journal.md))
+- **2026-12-01** — contributor work measured on our stand: their render-target pool holds 884 MB and
+  reuses 13 pieces with no change to the room line (held open, not merged); their staging-ring
+  counter is the proof for our issue #7; their negative on the tearing issue #4 moved the lead from
+  VRAM to `shaders touched pages that had no copy`.
+- **2026-12-01** — refresh sift (`VICTORY_REFRESH_SIFT`) adopted: the write-watch ask drops 35 %,
+  the frame's prepare time follows it down.
+
 ## Where we are
 
 | metric | value |
