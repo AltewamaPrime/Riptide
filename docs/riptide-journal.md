@@ -980,3 +980,16 @@ honest outcome - the picture was already right, and the measurement said so.
    Rule now written into every subagent brief: never launch the game; take `tools\game.lock` first.
 2. The focus script's presses landed but the title did not leave the menu on three separate occasions
    tonight, while a human pressing Enter did. An unattended run that reports exit 4 is not a run.
+
+## 2026-12-02 - CORRECTION: the depth twin barrier is NOT closed
+
+The entry above says "no dark blocky patches either way" and archives the switch. That is wrong, and
+the error is mine: I read "Id say it closed" as "close the issue" when it meant **the game was
+closed**. The barrier-off comparison was never run.
+
+What is actually known: with `VICTORY_DEPTH_TWIN_BARRIER=1` the maintainer looked at walls and saw
+**no dark blocky patches**. That is one arm of an A/B, not a result. The switch is restored to the
+profile table and the question stays open until the same wall is looked at with it off.
+
+Appending rather than editing the paragraph above, because the record is append-only - but anyone
+reading it should take this entry as the truth and the one above as a mistake.
