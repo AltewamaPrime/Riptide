@@ -54,13 +54,24 @@ whether the cluster-light programs take an approximate form.
 chosen. No fix before that line exists.
 Files: `crates/victory-shader/src/fold.rs`, `emit/mod.rs`.
 
-### 2. Descriptor-slot marks (in progress)
+### 2. Descriptor-slot marks (parked — needs `memcpy` interposition)
 
 The layer compares ~600,000 descriptor slots a frame to find the ones the title
-wrote. Marking the stores instead is measured at **6–12 ms** on a sibling fork.
+wrote. Marking the six stores instead is measured at **6–12 ms** on a sibling fork.
 
-**Accept:** log line shows slots compared falling, no stale-descriptor artifacts
-over a 10-minute session, exact fallback if a mark is missed.
+Our port was built and run: the six stores are sound, but **446 view records a frame
+bypass them** (the title copies records with `memcpy`/`memmove`), and the fallback
+cannot cover them at frame-rate-dependent freshness. A stale view in a root slot is a
+wrong descriptor, and one such draw took the frame to 2.5 s (0.4 fps, card 98 % busy).
+The slice rotation was also keyed to origin tokens, so the whole heap was read every
+frame.
+
+**To make it sound:** interpose `memcpy`/`memmove` to mark destinations; restore the
+written-range fallback (not whole 64 KiB pages); key slices to rendered frames. Do not
+fix the slice key alone — that lengthens the stale window.
+
+**Accept:** slots compared fall, zero stale descriptors over a 10-minute session, and
+the page scan returns exactly when the switch is off.
 
 ### 3. 16 MiB sections of title pages (open)
 
