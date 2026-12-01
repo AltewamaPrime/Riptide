@@ -191,7 +191,7 @@ pub(super) fn line_stats(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "refreshes a flight's writes cross through another copy, per frame (VICTORY_CROSS_SETTLE): {:.1} crossed ranges \
+        "refreshes that cross a flight's writes through another copy, per frame (VICTORY_CROSS_SETTLE): {:.1} crossed ranges \
          ({:.1} KB) in {:.1} submissions settled before their refreshes",
         s[0],
         s[2] / 1024.0,
