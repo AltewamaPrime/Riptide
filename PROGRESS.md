@@ -88,6 +88,20 @@ Worth knowing before proposing it: deferred list translation (`VICTORY_THIN=1`, 
 across eight threads) and shader-side heap indexing (`ResourceDescriptorHeap`, SM 6.6) are both in
 this tree and in use. The CPU side is not where we are behind.
 
+## Where to help
+
+Pick by appetite; each of these says what "done" means, and none of them needs the title running to
+start.
+
+| issue | size | why it is worth doing |
+|---|---|---|
+| [#22 picture proof](https://github.com/Nixitov/Riptide/issues/22) | a weekend | turns "looks fine" into a number; every picture claim in this repo needs it |
+| [#21 A/B pair that refuses](https://github.com/Nixitov/Riptide/issues/21) | a weekend | three of our last five A/B pairs were unusable and we found out afterwards |
+| [#1 lamps instrumentation](https://github.com/Nixitov/Riptide/issues/1) | a day | which lowering form the light-atlas programs take; small, logged, no GPU work |
+| [#23 typed upload, phase 1](https://github.com/Nixitov/Riptide/issues/23) | a week | the only idea that cuts bytes moved without changing how a texture is backed |
+| [#9 real budget + LRU](https://github.com/Nixitov/Riptide/issues/9) | weeks | the black loads under pressure; the hardest memory item |
+| [#5 static-only DXR](https://github.com/Nixitov/Riptide/issues/5) | weeks | one BLAS at load, never refit; nobody in the field has built it |
+
 ## How we work
 
 One variable per build, behind a switch, **default off until a counter proves it fired**. The
