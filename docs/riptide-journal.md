@@ -810,3 +810,36 @@ read from it, not absolutes.
 Next: the shard build (`VICTORY_PLACED_SHARDS`) and the constants-once memo. If sharding moves
 `make`, the lock was the cost; if it does not, the driver call is, and the answer is a global
 (texture, desc) -> descriptor cache rather than more per-list work.
+
+## 2026-12-02 - constants-once: the counter fires, the frame does not move
+
+Ported ProjectLeonida/mandy's per-list, content-keyed constant memo (PR #2850) behind
+`VICTORY_CONSTANTS_ONCE=1`. A/B on the same binary, same save, standing.
+
+```
+const1: draws a frame: 5686 in 100.9 ms (prep 98.5, tables 83.6: views 8.72, words 1.39)
+       constants: 16523 fills, 13392 skipped
+const1: draws a frame: 5729 in 102.2 ms (prep 99.6, tables 84.8)  constants: 16802 fills, 13602 skipped
+const1: draws a frame: 5756 in 107.0 ms (prep 104.3, tables 88.9) constants: 16969 fills, 13750 skipped
+const0: draws a frame: 5958 in 103.6 ms (prep 100.7, tables 84.0: views 8.08, words 1.88)
+const0: draws a frame: 5960 in 108.6 ms (prep 105.8, tables 89.1)  words 1.80
+const0: draws a frame: 5832 in 101.3 ms (prep 98.8, tables 83.3)   words 1.75
+```
+
+**81 % of fills collapse** (13,392 of 16,523) - more than mandy's 71 %. That is ~3.4 MB a frame of
+256-byte copies and 13k scratch slices not taken. And the frame does not move: 100.9-107.0 ms with
+the memo against 101.3-108.6 without, 	ables and prep overlapping, words maybe 0.2 us a draw
+lower - under the noise.
+
+Which is what mandy's own number predicted: -0.39 ms on their frame. Ours is 100 ms; a 0.4 % change
+is not measurable in a standing run.
+
+Verdict: mechanism verified, **not adopted as a performance change**. Branch kept, switch off. The
+constant fills were never the wall - the census agreed (11,857 of 58,582 records) and the split
+agreed (the cost is make, not the fill).
+
+Process note: both A/B runs needed the maintainer to focus the window and press Enter - the
+automation's focus step failed twice ("no visible window"), and its key presses went nowhere. A run
+that a human had to start is still a valid measurement, but the harness must not report it as
+unattended. To fix: wait for the window to exist before pressing, and press again on a timeout
+instead of giving up.
