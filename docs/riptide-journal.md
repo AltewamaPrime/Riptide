@@ -653,3 +653,20 @@ whole chain. Guard: print the resolved profile (-Show) before every test.
   textures) and how much of iews is eadable() (uploads/barriers) vs descriptor construction.
   That decides whether a buffer-table cache (pin + Arc::ptr_eq window) is worth another build or
   the per-draw path needs a structural change.
+
+### What a table miss is made of (2026-12-01 night)
+Census at ~5,650 draws, diag build:
+
+`
+table misses a frame: 9,167 tables, 58,058 records
+  placed 41,154 (71 %), constants 11,676 (20 %), textures 2,920 (5 %, static 2,407),
+  buffers 2,091 (3.6 %), other 217
+`
+
+Inside iews (8.9 us a draw), **eadable is only 0.6 us** - so the cost is descriptor
+construction, not uploads/barriers. The earlier cross-list cache covered only the 4 % that was
+static, which is why it saw 0-1 reuses; constants cannot be cached at all.
+
+Next: a per-frame **word cache for placed views**, keyed by (record hash, host texture, base,
+grown, first_shown), storing the 32 bytes and copying them into the fresh slots. Its hit rate
+decides whether the table path is cacheable or needs restructuring.
