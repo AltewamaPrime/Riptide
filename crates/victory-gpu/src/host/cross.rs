@@ -235,6 +235,10 @@ mod tests {
         // Writes outside what is refreshed are not copied.
         let out = found(vec![(a.clone(), 0x10_0f00, 0x10_1040, 1)]);
         assert_eq!(out, vec![(pa, 0x10_1000, 0x10_1040)]);
+        // A flight writing the refreshed copy itself is no crossing: its
+        // refresh leaves that range alone (`Shadow::update`).
+        let out = found(vec![(big.clone(), 0x10_1000, 0x10_1100, 1)]);
+        assert!(out.is_empty());
     }
 
     #[test]
