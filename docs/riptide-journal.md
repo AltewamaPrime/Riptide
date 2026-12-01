@@ -638,3 +638,18 @@ whole chain. Guard: print the resolved profile (-Show) before every test.
 - **Adopted**: daily = lamps + sift + NO_WAIT + VICTORY_CARD_COPIES_MB=2048.
 - **First time under 10 GB at 1440p with RT on.** Caveat: one ~5-minute session; needs a longer run.
 - Issue #14, branch ws/copy-budget (e38a151).
+
+### The submission path, measured (2026-12-01 night)
+- **Attribution** (ictory-attrib, diagnostics): draws a frame: 5,805 in 100.0 ms (prep 97.3,
+  tables 81.2, 5,600 hits, 9,311 misses). So **81 % of per-draw time is descriptor table work**.
+- **Split** (ictory-tablesplit): per draw, of 13.9 us in tables - **views 8.2**, other 3.8,
+  words 1.1, slot 0.43, hash 0.43. The cost is resolving each record's view (eadable() plus the
+  make), not the ring, the hash or the 32-byte copy.
+- **Cross-list cache** (ws/table-cache, VICTORY_TABLE_CACHE=1): correct only for static texture
+  tables (exact view comparison, pinned slots), and measured **0-1 reused tables a frame against
+  ~9,400 misses**. The misses are per-list constants (scratch address), buffers (chosen window) and
+  placed/tiled views - the classes the safety argument excludes.
+- Open question, being instrumented: the composition of the misses (constants vs buffers vs
+  textures) and how much of iews is eadable() (uploads/barriers) vs descriptor construction.
+  That decides whether a buffer-table cache (pin + Arc::ptr_eq window) is worth another build or
+  the per-draw path needs a structural change.
