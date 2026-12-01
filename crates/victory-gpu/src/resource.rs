@@ -2958,6 +2958,36 @@ impl Drop for InPc {
     }
 }
 
+/// Render targets made since the start and their estimated bytes, for W3:
+/// which sizes the title makes, how often, and how much may be aliased.
+/// `VICTORY_RT_STATS=1` (off by default; nothing is measured without it).
+static RT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+type RtSize = (u64, u64, u64, u64);
+static RT_SIZES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<RtSize, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+const RT_TARGET: u32 = 1;
+
+fn rt_stats_on() -> bool {
+    std::env::var_os("VICTORY_RT_STATS").is_some_and(|v| v == "1")
+}
+
+fn note_rt(d: &ResourceDesc) {
+    if !rt_stats_on() || d.flags & RT_TARGET == 0 {
+        return;
+    }
+    let bytes = (d.width as u64).saturating_mul(d.height as u64).saturating_mul(4);
+    let made = RT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let total = RT_STATS[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
+    let mut sizes = RT_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    *sizes.entry((d.width as u64, d.height as u64, d.format as u64, d.flags as u64)).or_default() += 1;
+    if made == 1 || made % 1024 == 0 {
+        let mut top: Vec<_> = sizes.iter().map(|(&key, &n)| (n, key)).collect();
+        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        top.truncate(5);
+        tracing::info!(made, estimated_bytes = total, top = ?top, "render targets made (VICTORY_RT_STATS=1)");
+    }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -3005,6 +3035,7 @@ fn host_texture_as(
     if d.flags & (TARGET | UNORDERED) != 0 {
         d.format = target_format(d.format);
     }
+    note_rt(&d);
     const DENY_SHADER_RESOURCE: u32 = 8;
     if d.flags & DENY_SHADER_RESOURCE == 0
         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
