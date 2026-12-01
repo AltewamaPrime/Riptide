@@ -1288,6 +1288,10 @@ pub(crate) struct HostTexture {
     pub(crate) aliased: std::sync::atomic::AtomicBool,
     /// A pooled render target has had its first-use initialization.
     pub(crate) initialized: std::sync::atomic::AtomicBool,
+    /// Its descriptor, to learn whether targets like it are transient.
+    rt_key: Option<RtKey>,
+    /// When it was made (ms), for that learning.
+    made_ms: u64,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2766,7 +2770,17 @@ impl HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let rt_key = (flags & RT_TARGET != 0).then(|| RtKey {
+            width: desc.Width,
+            height: desc.Height,
+            format: desc.Format.0 as u32,
+            flags,
+        });
+        if let Some(key) = rt_key {
+            rt_seen(key);
+        }
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -2783,6 +2797,8 @@ impl HostTexture {
             flags,
             aliased: Default::default(),
             initialized: Default::default(),
+            rt_key,
+            made_ms: crate::host::now_ms(),
         }
     }
 
@@ -2806,7 +2822,17 @@ impl HostTexture {
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let rt_key = (flags & RT_TARGET != 0).then(|| RtKey {
+            width: desc.Width,
+            height: desc.Height,
+            format: desc.Format.0 as u32,
+            flags,
+        });
+        if let Some(key) = rt_key {
+            rt_seen(key);
+        }
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -2821,6 +2847,8 @@ impl HostTexture {
             flags,
             aliased: Default::default(),
             initialized: Default::default(),
+            rt_key,
+            made_ms: crate::host::now_ms(),
         }
     }
 }
@@ -2834,6 +2862,11 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if let Some(key) = self.rt_key
+            && crate::host::now_ms().saturating_sub(self.made_ms) <= rt_transient_ms()
+        {
+            rt_short(key);
         }
     }
 }
@@ -2986,6 +3019,49 @@ static RT_SIZES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<
     std::sync::LazyLock::new(Default::default);
 const RT_TARGET: u32 = 1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RtKey {
+    width: u64,
+    height: u32,
+    format: u32,
+    flags: u32,
+}
+
+static RT_LIFE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<RtKey, (u32, u32)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn rt_transient_on() -> bool {
+    std::env::var_os("VICTORY_RT_TRANSIENT").is_some_and(|v| v == "1")
+}
+
+fn rt_transient_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_RT_TRANSIENT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(500, |ms| ms.clamp(16, 5000))
+    })
+}
+
+fn rt_seen(key: RtKey) {
+    let mut life = RT_LIFE.lock().unwrap_or_else(|e| e.into_inner());
+    life.entry(key).or_default().1 += 1;
+}
+
+fn rt_short(key: RtKey) {
+    let mut life = RT_LIFE.lock().unwrap_or_else(|e| e.into_inner());
+    life.entry(key).or_default().0 += 1;
+}
+
+pub(crate) fn rt_should_pool(key: RtKey) -> bool {
+    if !rt_transient_on() {
+        return true;
+    }
+    let life = RT_LIFE.lock().unwrap_or_else(|e| e.into_inner());
+    life.get(&key).is_some_and(|&(short, seen)| short >= 2 && short * 2 >= seen)
+}
+
 fn rt_stats_on() -> bool {
     std::env::var_os("VICTORY_RT_STATS").is_some_and(|v| v == "1")
 }
@@ -3077,7 +3153,13 @@ fn host_texture_as(
         }
         value
     });
-    if !reserved && crate::pool::rt_on() && d.flags & TARGET != 0 && d.sample_count <= 1 {
+    let rt_key = RtKey { width: d.width, height: d.height as u32, format: d.format, flags: d.flags };
+    if !reserved
+        && crate::pool::rt_on()
+        && d.flags & TARGET != 0
+        && d.sample_count <= 1
+        && rt_should_pool(rt_key)
+    {
         let initial = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
         let clear: *const windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_VALUE =
             clear_value.as_ref().map_or(std::ptr::null(), |v| std::ptr::from_ref(v).cast());
