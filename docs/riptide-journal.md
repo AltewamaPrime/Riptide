@@ -910,3 +910,33 @@ costing the render-target pool).
 
 Shards stay off by default: verified, not credited (under 15 % is noise by our own contract). They are
 kept because the cache work above sits on top of them.
+
+## 2026-12-02 - #8 closed on a ten-minute session, and the switch named right
+
+Acceptance was never code: the skip shipped with the refresh sift. It was the ten minutes.
+
+Session: daily, 1440p internal, RT on, 16 frames captured 30 s apart with the new
+`tools/capture-window.ps1`.
+
+```
+the write watch, a frame: 1,335-1,398 kernel askings over ~6.2M 4 KiB parts walked (24.0 GB),
+  3,869-4,395 found written, 24.7 ms in all (18.5 us an asking)
+```
+
+Mean brightness 86-110 over the whole session, no tile went dark, askings and time flat. The maintainer
+looked at the frames and confirmed no surface showing an old mip. Closed.
+
+**Correction that matters more than the closure**: the switch that restores the old behaviour is
+`VICTORY_LIGHT_REFRESH=0`, not `VICTORY_REFRESH_SIFT`. The sift only selects the 1 MiB ask-join
+(`watch.rs:518`); the skip is unconditional while `watch::light()` is on (`watch.rs:1257`).
+A wrong off-switch is worse than no switch: it makes a change look revertible when it is not.
+
+**Also settled**: fusion *within* a flush already exists (`ask_ahead` sorts and groups the pieces,
+one `kernel_written` per run, 4 KiB parts kept), so that row of #8 was already done. Only
+cross-submission fusion is unbuilt, and it would skip writes landing between submissions - needs a
+write barrier and a proof.
+
+Tooling lesson, again from a silent failure: `capture-window.ps1` returned its `Write-Output`
+lines as part of its return value, so a failed `BitBlt` read as success and four of twenty captures
+vanished without a word. It now writes progress with `Write-Host`, returns one boolean, and verifies
+the file exists after saving.
