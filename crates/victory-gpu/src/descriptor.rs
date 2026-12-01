@@ -239,6 +239,7 @@ pub(crate) fn slots_in_use(shown: u32) -> Vec<String> {
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    crate::descriptor_marks::mark(handle);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -288,6 +289,10 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
     let Some(range_end) = dst.checked_add(len) else {
         return;
     };
+    // Our own copy's slots, as `mirror` marks a single one (`descriptor_marks`).
+    for i in 0..u64::from(count) {
+        crate::descriptor_marks::mark(dst + i * step);
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut overlaps = heaps.iter().filter(|&&(start, end, _)| dst < end && start < range_end);
     let Some(&(start, end, at)) = overlaps.next() else {
@@ -603,16 +608,30 @@ pub(crate) fn sync_heaps() {
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
-        spent[0] += since(began);
+        // Renderer marks: the slots the title's patched record stores and our
+        // calls told of, in place of the changed pages; and one page slice of
+        // the write watch a frame as the fallback (`descriptor_marks`).
+        let told = if crate::descriptor_marks::adopted(start) {
+            crate::descriptor_marks::take(start)
+        } else {
+            None
+        };
         let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
+        if let Some(runs) = &told {
+            let pages = crate::descriptor_marks::fallback_pages(written, start, end, frame);
+            parts = crate::descriptor_marks::plan_parts(start, end, step, mirrored_count, runs, &pages);
+        } else {
+            for (range_from, range_end) in written.take(start as usize, end as usize) {
+                let mut page = range_from & !(crate::watch::PAGE - 1);
+                while page < range_end {
+                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
+                    page += crate::watch::PAGE;
+                }
             }
         }
+        spent[0] += since(began);
+        // The marks' runs are short: more of them a job.
+        let per_job = if told.as_ref().is_some_and(|runs| !runs.is_empty()) { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -620,13 +639,13 @@ pub(crate) fn sync_heaps() {
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(per_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
-            for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
+            for &(from, to) in parts.chunks(per_job).nth(n).unwrap_or_default() {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // A record that straddles the range's ends is left
                 // to the range that holds its first byte.
@@ -683,6 +702,11 @@ pub(crate) fn sync_heaps() {
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
+                    // The fallback of the marks: a changed record that no
+                    // mark told of, made now (and counted).
+                    if told.is_some() && !told.as_ref().is_some_and(|runs| crate::descriptor_marks::was_taken(runs, index)) {
+                        crate::descriptor_marks::missed(!samplers && word(0) == VIEW_TAG);
+                    }
                     if !samplers && word(0) == VIEW_TAG {
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
@@ -721,6 +745,7 @@ pub(crate) fn sync_heaps() {
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         drop(copied);
+        let looked_before = looked;
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
@@ -737,6 +762,9 @@ pub(crate) fn sync_heaps() {
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
             }
+        }
+        if told.is_some() {
+            crate::descriptor_marks::compared(looked - looked_before);
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
@@ -1104,6 +1132,8 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        drop(heaps);
+        crate::descriptor_marks::let_go(self.start);
     }
 }
 
@@ -2085,6 +2115,17 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    #[cfg(windows)]
+    let written = (placed && visible)
+        .then(|| crate::watch::track(start as usize, size as usize, true))
+        .flatten();
+    // The title's placed view heap: its six record stores tell which slots
+    // they wrote (`descriptor_marks`). The first such heap only; another is
+    // looked at by its pages, as before.
+    #[cfg(windows)]
+    if written.is_some() && desc.kind == VIEWS_KIND {
+        crate::descriptor_marks::adopt(start, desc.count);
+    }
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2095,9 +2136,7 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
-        written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
-            .flatten(),
+        written,
     });
     #[cfg(windows)]
     if visible {

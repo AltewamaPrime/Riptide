@@ -30,6 +30,8 @@ mod faultbook;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
+#[cfg(windows)]
+pub mod descriptor_marks;
 pub mod device;
 #[cfg(windows)]
 mod draw;

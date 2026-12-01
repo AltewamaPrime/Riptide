@@ -312,6 +312,28 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // The title's six descriptor-record stores tell the layer which slots
+        // they wrote (`victory-gpu`'s `descriptor_marks`).
+        if victory_gpu::descriptor_marks::on() {
+            // SAFETY: as above; the marks stay for as long as the image runs.
+            let done = unsafe {
+                victory_loader::descriptor_sites::apply(
+                    image.base(),
+                    size,
+                    victory_gpu::descriptor_marks::marks_address(),
+                )
+            };
+            let wanted = victory_loader::descriptor_sites::SITES.len();
+            let patched = done.iter().filter(|d| **d == victory_loader::descriptor_sites::Hooked::Done).count();
+            victory_gpu::descriptor_marks::hooked(image.base(), size, patched, wanted);
+            if patched == wanted {
+                println!("slot marks: {patched} of {wanted} record stores patched (VICTORY_SLOT_MARKS=1), marks on");
+            } else {
+                println!(
+                    "slot marks: {patched} of {wanted} record stores patched (VICTORY_SLOT_MARKS=1), off: all are needed; the page route, as before"
+                );
+            }
+        }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
