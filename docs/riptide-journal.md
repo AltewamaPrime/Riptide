@@ -957,3 +957,26 @@ original sighting was real, but nobody has reproduced it and a fix we cannot nam
 
 Lesson for the record: the sighting never recorded **which profile** it happened on, which is why
 two of the three negatives are only negatives for a configuration.
+
+## 2026-12-02 - both picture items answered, and neither leaves a switch behind
+
+**Tearing (#4)**: seven minutes at the chair/Y-SIT spot with the proof counter on; 62 frames; all 196
+frame lines 	itle buffers 0.0 refreshes 0.00 MB written under a flight that reads them. No stretch
+on screen and the hazard never fired. Third negative. Parked, not closed.
+
+**Depth twin barrier (VICTORY_DEPTH_TWIN_BARRIER)**: the maintainer looked at walls with it on and
+with it off (same exe, env only) - **no dark blocky patches either way**. So the switch has nothing to
+prove and it is out of the profile table, archived in
+`VIctory-research\launcher-archive\removed-profiles.2026-12-02-0055.ps1` with the reason in the file.
+
+That is the pattern we want for a switch: it enters with a counter and a picture, and it leaves when
+neither can show a difference. Four of the last five picture items ended this way, which is the
+honest outcome - the picture was already right, and the measurement said so.
+
+### Two process failures worth recording
+
+1. A subagent launched its own game while the maintainer was driving one. Two instances competed for
+   the card; one showed 5 fps, the other sat at a menu. Nothing measured in that window is usable.
+   Rule now written into every subagent brief: never launch the game; take `tools\game.lock` first.
+2. The focus script's presses landed but the title did not leave the menu on three separate occasions
+   tonight, while a human pressing Enter did. An unattended run that reports exit 4 is not a run.
