@@ -107,10 +107,16 @@ function WorldDrawn {
 
 for ($i = 0; $i -lt $Presses; $i++) {
     $fg = [FZ]::Force($h)
-    Write-Output "press $($i + 1): foreground=$fg"
+    Write-Output "press round $($i + 1): foreground=$fg"
     if (-not $fg) { Start-Sleep -Seconds 1; continue }
+    # The intro goes: Enter (start), then the "press A/Enter to play" prompt a
+    # little later; a Space also dismisses it. Send all three before waiting.
     [FZ]::Tap(0x0D)
-    for ($s = 0; $s -lt 8; $s++) {
+    Start-Sleep -Seconds 2
+    [FZ]::Tap(0x20)
+    Start-Sleep -Seconds 2
+    [FZ]::Tap(0x0D)
+    for ($s = 0; $s -lt 20; $s++) {
         Start-Sleep -Seconds 1
         if (WorldDrawn) { Write-Output "WORLD REACHED (draws in the log)"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 0 }
     }
