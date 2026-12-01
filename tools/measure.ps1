@@ -1,14 +1,18 @@
-# Measures a run log the way docs/measurements.md asks: compile hitches out, median and
-# p10 in, a draw band beside them, and a delta that says so when it is under 15 %.
+# Measures a run log the way docs/measurements.md asks: compile hitches and menu/loading
+# frames out, median and p10 in, a draw band beside them, and a delta that says so when
+# it is under 15 %.
 #   tools\measure.ps1 -Log <log>[,<log>...] -Label <label>[,<label>...]
 #   tools\measure.ps1 -Compare <A.log>,<B.log> -Label <A label>,<B label>
+# -MinDraws <n>   frames with fewer draws are the menu or loading screen, not gameplay
+#                 (default 500). -MinDraws 0 is the escape hatch for a menu-only measurement.
 # -Label is required for every log: moving and standing are different measurements, and
 # the log does not record which one was taken.
 
 param(
     [Parameter(Position = 0)][string[]]$Log,
     [string[]]$Compare,
-    [string[]]$Label
+    [string[]]$Label,
+    [int]$MinDraws = 500
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +22,7 @@ function Show-Usage {
     Write-Host 'usage: tools\measure.ps1 -Log <log>[,<log>...] -Label <label>[,<label>...]'
     Write-Host '       tools\measure.ps1 -Compare <A.log>,<B.log> -Label <A label>,<B label>'
     Write-Host '       powershell -File tools\measure.ps1 -Compare "A.log,B.log" -Label "A label|B label"'
+    Write-Host '       -MinDraws <n>   frames with fewer draws are menu/loading (default 500); 0 keeps them.'
     Write-Host '-Label is required for every log: "moving" and "standing" are different'
     Write-Host 'measurements (docs/measurements.md), and the log does not say which was taken.'
 }
@@ -70,7 +75,7 @@ $reRoom = [regex]'the texture queue''s room: (?<used>\d+) MB in use - (?<free>\d
 $reProfile = [regex]'^# profile=(?<profile>\S+)'
 
 function Measure-Log {
-    param([string]$Path, [string]$Label)
+    param([string]$Path, [string]$Label, [int]$MinDraws)
 
     $full = (Resolve-Path -LiteralPath $Path).ProviderPath
     $fps = New-Object System.Collections.Generic.List[double]
@@ -88,6 +93,7 @@ function Measure-Log {
     $draws = New-Object System.Collections.Generic.List[double]
     $frames = 0
     $excluded = 0
+    $belowFloor = 0
     $unmatched = 0
     $splitParts = @()
     $queueMs = New-Object System.Collections.Generic.List[double]
@@ -109,28 +115,37 @@ function Measure-Log {
                 $frames++
                 $m = $reFrame.Match($line)
                 if ($m.Success) {
-                    # A frame where pipelines were being made is a compile hitch, not rendering.
+                    # A frame where pipelines were being made is a compile hitch; a frame
+                    # below the draw floor is the menu or the loading screen. Neither is
+                    # the scene being measured, so neither is quoted.
+                    $frameDraws = Get-Num $m.Groups['draws'].Value
                     if ((Get-Num $m.Groups['made'].Value) -gt 0) {
                         $excluded++
+                    } elseif ($frameDraws -lt $MinDraws) {
+                        $belowFloor++
                     } else {
                         $fps.Add((Get-Num $m.Groups['fps'].Value))
                         $ms.Add((Get-Num $m.Groups['ms'].Value))
                         $prep.Add((Get-Num $m.Groups['prep'].Value))
-                        $draws.Add((Get-Num $m.Groups['draws'].Value))
+                        $draws.Add($frameDraws)
                     }
                 } else {
                     # Keep the frame if only the long tail has changed shape; drop the hitch
-                    # if the line says a pipeline was being made.
+                    # if the line says a pipeline was being made, and drop a frame below the
+                    # draw floor if its draw count can still be read.
                     $loose = $reFrameLoose.Match($line)
                     $made = $reMade.Match($line)
                     if ($loose.Success) {
+                        $d = $reDraws.Match($line)
+                        $frameDraws = if ($d.Success) { Get-Num $d.Groups['draws'].Value } else { $null }
                         if ($made.Success -and (Get-Num $made.Groups['made'].Value) -gt 0) {
                             $excluded++
+                        } elseif ($null -ne $frameDraws -and $frameDraws -lt $MinDraws) {
+                            $belowFloor++
                         } else {
                             $fps.Add((Get-Num $loose.Groups['fps'].Value))
                             $ms.Add((Get-Num $loose.Groups['ms'].Value))
-                            $d = $reDraws.Match($line)
-                            if ($d.Success) { $draws.Add((Get-Num $d.Groups['draws'].Value)) }
+                            if ($null -ne $frameDraws) { $draws.Add($frameDraws) }
                             $unmatched++
                         }
                     } else {
@@ -219,6 +234,7 @@ function Measure-Log {
         Frames        = $frames
         Used          = $fps.Count
         Excluded      = $excluded
+        BelowFloor    = $belowFloor
         Unmatched     = $unmatched
         MedianFps     = Get-Median $fpsSorted
         P10Fps        = Get-Pct $fpsSorted 0.1
@@ -249,15 +265,20 @@ function Show-Log($r) {
     Write-Host $head
     if ($r.Used -eq 0) {
         if ($r.Frames -gt 0) {
-            Write-Host ('  no usable frame lines: all {0} frames had pipelines being made (compile hitches), so nothing is quoteable.' -f $r.Frames)
+            Write-Host ('  no usable frame lines: all {0} frames were compile hitches or below the draw floor.' -f $r.Frames)
         } else {
             Write-Host '  no usable frame lines: the log has no frame lines, or they are in another shape.'
         }
         return
     }
 
-    $excludedNote = if ($r.Excluded -gt 0) { '{0} excluded as compile hitches' -f $r.Excluded } else { 'no compile hitches excluded' }
+    $excludedNote = if ($r.Excluded -gt 0) { '{0} compile hitches excluded' -f $r.Excluded } else { 'no compile hitches' }
     Write-Host ('  frames       {0} used of {1} ({2})' -f $r.Used, $r.Frames, $excludedNote)
+    if ($MinDraws -gt 0) {
+        Write-Host ('  excluded     {0} frames below {1} draws (menu/loading)' -f $r.BelowFloor, $MinDraws)
+    } else {
+        Write-Host ('  excluded     {0} frames below 0 draws (floor off: menu-only measurement)' -f $r.BelowFloor)
+    }
 
     $split = ''
     if ($null -ne $r.MedianSplit) {
@@ -436,6 +457,10 @@ for ($i = 0; $i -lt $Label.Count; $i++) {
         exit 2
     }
 }
+if ($MinDraws -lt 0) {
+    Write-Host ('refusing: -MinDraws {0} is negative.' -f $MinDraws)
+    exit 2
+}
 
 $results = @()
 for ($i = 0; $i -lt $paths.Count; $i++) {
@@ -444,14 +469,22 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
         Write-Host ('refusing: no such log: {0}' -f $p)
         exit 2
     }
-    $results += Measure-Log -Path $p -Label $Label[$i].Trim()
+    $results += Measure-Log -Path $p -Label $Label[$i].Trim() -MinDraws $MinDraws
+}
+
+# Below this many samples a median is one or two frames wearing a number. Refuse rather
+# than quote it: both exclusions together can leave a log with almost nothing usable.
+$minFrames = 5
+$thin = @($results | Where-Object { $_.Used -lt $minFrames })
+if ($thin.Count -gt 0) {
+    foreach ($r in $thin) {
+        Write-Host ('refusing: {0} has {1} usable frame(s); {2} are needed after excluding compile hitches and frames below {3} draws.' -f $r.Name, $r.Used, $minFrames, $MinDraws)
+    }
+    Write-Host 'Run a longer stretch of gameplay. For a menu-only measurement, pass -MinDraws 0 and label it as such.'
+    exit 2
 }
 
 if ($useCompare) {
-    if ($results[0].Used -eq 0 -or $results[1].Used -eq 0) {
-        Write-Host 'refusing: one of the logs has no usable frame lines.'
-        exit 2
-    }
     Show-Compare $results[0] $results[1]
 } else {
     foreach ($r in $results) { Show-Log $r }
