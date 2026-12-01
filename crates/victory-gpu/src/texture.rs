@@ -58,10 +58,14 @@ pub(crate) struct Staging {
     /// The slot the submission in progress detiled into.
     selected: std::sync::atomic::AtomicUsize,
     /// The fence value of the submission that last recorded a copy from each
-    /// slot, and its number (0: none): the proof (`RING_STATS`) and what the
-    /// ring waits for before it writes a slot again.
+    /// slot, and its number (0: none): what the ring waits for before it
+    /// writes a slot again.
     slot_fences: [std::sync::atomic::AtomicU64; 3],
     slot_submissions: [std::sync::atomic::AtomicU64; 3],
+    /// The fence value of the most recent copy from any slot: the
+    /// single-buffer race the ring exists to avoid, which a same-slot check
+    /// alone cannot see once the slots differ.
+    latest_fence: std::sync::atomic::AtomicU64,
     /// Its bytes (one slot; a ring's slots are all this size).
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -208,10 +212,11 @@ fn proof() -> bool {
 }
 
 /// Since the last frame line: staging buffers detiled while an earlier
-/// submission that recorded a copy from the same slot was still on the card
-/// (the proof), and how many of those the ring waited for. With the ring off
-/// the first is the race itself; with it on the two are the same, the wait
-/// being what the count made safe.
+/// submission that recorded a copy from the texture was still on the card
+/// (the proof: with one buffer this is the race itself), and how many of
+/// those were a write of the very slot that copy reads, which the ring
+/// waited for. With the ring on the first stays non-zero while the second is
+/// zero: the slots differ, which is what makes the detile safe.
 pub(crate) static RING_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -2015,6 +2020,7 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         self.slot_fences[slot].store(fence, Relaxed);
         self.slot_submissions[slot].store(number, Relaxed);
+        self.latest_fence.fetch_max(fence, Relaxed);
     }
 
     /// [`Staging::note_copy_at`] of the slot [`Staging::select_slot`] chose.
@@ -2032,6 +2038,7 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         self.slot_fences[0].store(fence, Relaxed);
         self.slot_submissions[0].store(number, Relaxed);
+        self.latest_fence.fetch_max(fence, Relaxed);
     }
 
     /// The slot submission `ordinal` writes: its number modulo the ring
@@ -2053,21 +2060,30 @@ impl Staging {
         let fence = self.slot_fences[slot].load(Relaxed);
         let was = self.slot_submissions[slot].load(Relaxed);
         // An earlier submission's copy from this slot may still be on the
-        // card. With the ring off this is the race itself (`RING_STATS[0]`);
-        // with it on, the wait below is what makes the write safe.
-        if ordinal != 0
+        // card. With the ring off this is the race itself; with it on, the
+        // wait below is what makes the write of this slot safe.
+        let slot_in_flight = ordinal != 0
             && fence != 0
             && was != ordinal
-            && crate::host::staging_fence_in_flight(fence)
-        {
+            && crate::host::staging_fence_in_flight(fence);
+        // The copy from *any* slot may be on the card: with the ring on the
+        // slots differ, so the same-slot test above is false although a
+        // single staging buffer would have overwritten the bytes that copy
+        // reads. Counted only (`RING_STATS[0]`), never waited for: a
+        // different slot is what makes the write safe (`RING_STATS[1]` is
+        // the same-slot waits).
+        let latest = self.latest_fence.load(Relaxed);
+        let any_in_flight = ordinal != 0
+            && latest != 0
+            && latest < submission_fence()
+            && crate::host::staging_fence_in_flight(latest);
+        if proof() && (slot_in_flight || any_in_flight) {
+            RING_STATS[0].fetch_add(1, Relaxed);
+        }
+        if slot_in_flight && ring() {
+            crate::host::staging_wait_fence(fence);
             if proof() {
-                RING_STATS[0].fetch_add(1, Relaxed);
-            }
-            if ring() {
-                crate::host::staging_wait_fence(fence);
-                if proof() {
-                    RING_STATS[1].fetch_add(1, Relaxed);
-                }
+                RING_STATS[1].fetch_add(1, Relaxed);
             }
         }
         self.selected.store(slot, Relaxed);
@@ -2580,6 +2596,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         selected: std::sync::atomic::AtomicUsize::new(0),
         slot_fences: [const { std::sync::atomic::AtomicU64::new(0) }; 3],
         slot_submissions: [const { std::sync::atomic::AtomicU64::new(0) }; 3],
+        latest_fence: std::sync::atomic::AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         size: total,
         footprints,
