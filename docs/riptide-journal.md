@@ -745,3 +745,35 @@ xmem's paging, unmeasured, and now legally radioactive: do not vendor it.
 
 Our parent `readmet3xt-lab/foxhound` is still up. Complete bundles of every Riptide branch are kept
 locally (`VIctory-research\backups`).
+
+## 2026-12-02 - write-through placed views: no-go as a performance fix
+
+Assessed lobomfz/VIctory-xmem `914276d6` + `dbd059f8` (copies land in the twins placed over the
+same memory; per-subresource write tracking) against our tree, read-only.
+
+What it would cost: ~2.5-3 weeks. Two reasons it does not pay:
+
+1. **The 71 % are not the twins.** `placed_twins` only returns views under a *destination of a
+   copy* - xmem's own log counts 128 such copies in a session. Our 41,154 placed records are the
+   world's ~3,000 placed textures, which no bake copies into. Write-through changes nothing for them.
+2. **It does not touch the cost.** `placed_words_into` still calls `texture_at` (global mutex) +
+   `want_level` (per-resource mutex) + `host_copy` per record. That is the 8.2 us, and the
+   write-through design leaves it exactly where it is.
+
+It is still a real *correctness* fix (baked decorations that never reach the twin), and it is recorded
+as such, behind its own switch, outside the 85 ms argument. The hard part if anyone does it: our
+`Staging` tracks a whole-buffer `dirty` flag and knows nothing about levels, so `dbd059f8`
+requires adding per-level change tracking to the hottest path *before* the copy work can be trusted -
+and on this tree the twin is tiled, so "make it whole first" fights the subsystem that got our texture
+footprint down.
+
+### The lead that came out of it
+
+`texture_at` takes **one global `std::sync::Mutex<BTreeMap<..>>`** (`resource.rs:3608`, locked at
+3732) for every placed lookup: 41,154 times a frame, replayed across eight `VICTORY_THIN` threads.
+`want_level` then takes each resource's own `made` mutex. That is a serialization point on the
+hottest path and the most likely home of the 8.2 us, given `readable` is only 0.6.
+
+Being built now: instrumentation (acquisitions, contentions, time held) plus a sharded map behind
+`VICTORY_PLACED_SHARDS` (default 0 = today). Falsifiable: if contentions are near zero, the lock is
+not the cost and the shard is not credited.
