@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1022,6 +1022,36 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// Whether the submission that signalled fence value `value` has not run
+/// yet: what a staging slot's last copy waits for before it is written again
+/// (`crate::texture::ring`). A plain query of our fence.
+pub(crate) fn staging_fence_in_flight(value: u64) -> bool {
+    value != 0 && host_made().is_some_and(|host| unsafe { host.fence.GetCompletedValue() } < value)
+}
+
+/// Waits until the submission that signalled `value` has run. Called only
+/// where a ring slot is about to be written again while an earlier copy from
+/// it may still be on the card, so it is rare; with the ring off it is not
+/// called at all.
+pub(crate) fn staging_wait_fence(value: u64) {
+    if !staging_fence_in_flight(value) {
+        return;
+    }
+    let Some(host) = host_made() else {
+        return;
+    };
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    // SAFETY: our fence and event; the handle is closed after the wait.
+    unsafe {
+        if host.fence.SetEventOnCompletion(value, event).is_ok() {
+            WaitForSingleObject(event, INFINITE);
+        }
+        let _ = CloseHandle(event);
+    }
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -2899,6 +2929,10 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Textures whose upload copy this list records from slot 0 (the ring's
+    /// slot 0): noted with the submission's fence when it is sent
+    /// (`crate::texture::note_copy_sent`).
+    recorded_uploads: Vec<std::sync::Arc<crate::texture::Staging>>,
     uploads: Vec<ID3D12Resource>,
     /// Pooled per-copy upload buffers returned to [`LIST_UPLOAD_POOL`] when dropped.
     pooled_uploads: Vec<ListUpload>,
@@ -3450,6 +3484,9 @@ struct Handoff {
     take: Option<CardTake>,
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
+    /// Textures whose slot-0 copy this submission records: noted with its
+    /// fence when this thread sends it.
+    uploads: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
 }
@@ -6594,6 +6631,11 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        // The slot-0 copies this submission records are on their way: a
+        // later write of slot 0 waits for this fence (`crate::texture::ring`).
+        for staging in &h.uploads {
+            staging.note_copy_sent(h.fence, h.number);
+        }
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -6970,6 +7012,10 @@ impl Host {
         // them so, the waking overlapping the asking below.
         let _hot = crate::shadow::hot();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // What its texture refreshes key their staging ring slots by
+        // (`crate::texture`), and the fence that a later write of a slot
+        // waits for.
+        crate::texture::submission_begins(this_submission, late, *submitted + 1);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -7126,6 +7172,13 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            let uploads: Vec<_> = runs.iter().flat_map(|l| l.recorded_uploads()).collect();
+            // Its copies are not sent yet, but its fence is given: a later
+            // write of slot 0 waits for this submission even before the
+            // sender takes it.
+            for staging in &uploads {
+                staging.note_copy_sent(*submitted, this_submission);
+            }
             SUBMISSION_US[0].fetch_add(started.elapsed().saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -7139,6 +7192,7 @@ impl Host {
                 take,
                 flown,
                 heaps: heaps_synced,
+                uploads,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
             };
             let sent = Sent {
@@ -7179,6 +7233,11 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
+            // Slot-0 copies go with this submission: a later write of slot 0
+            // waits for its fence (`crate::texture::ring`).
+            for staging in runs.iter().flat_map(|l| l.recorded_uploads()) {
+                staging.note_copy_sent(*submitted, this_submission);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
@@ -7317,6 +7376,11 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        // Every group has run and been waited for: slot 0's last copies are
+        // behind `*submitted` (a later write of it is never refused).
+        for staging in runs.iter().flat_map(|l| l.recorded_uploads()) {
+            staging.note_copy_sent(*submitted, this_submission);
+        }
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -9013,6 +9077,18 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    /// The list records a copy from slot 0 of `staging`: the submission that
+    /// sends it notes the slot's fence then (`crate::texture::note_copy_sent`),
+    /// after every refresh of the submission has chosen its slot.
+    pub(crate) fn upload_recorded(&self, staging: std::sync::Arc<crate::texture::Staging>) {
+        self.deferred().recorded_uploads.push(staging);
+    }
+
+    /// The uploads this list records from slot 0 ([`HostList::upload_recorded`]).
+    pub(crate) fn recorded_uploads(&self) -> Vec<std::sync::Arc<crate::texture::Staging>> {
+        self.deferred().recorded_uploads.clone()
     }
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
@@ -11051,6 +11127,11 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // Staging buffers detiled under an earlier submission's copy that
+            // may still have been on the card, and how many the ring waited
+            // for (`VICTORY_STAGING_RING=0` is the race itself;
+            // `VICTORY_STAGING_PROOF=0` leaves both at 0).
+            let [staging_in_flight, staging_waited] = crate::texture::staging_races();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -11292,7 +11373,8 @@ impl Meter {
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
+                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB ({staging_in_flight} staging \
+                 rewrites met an earlier upload still on the card, {staging_waited} waited for by the ring); {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \

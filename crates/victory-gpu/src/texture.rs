@@ -32,19 +32,39 @@ macro_rules! once {
     }};
 }
 
-/// A texture's upload state: the staging buffer laid out as the host
-/// texture's subresources, and what was last detiled.
-pub(crate) struct Staging {
-    /// A buffer of its own, or the block [`Staging::piece`] is part of.
+/// One staging buffer of a texture: its own, or a block of the pool.
+struct Slot {
     buffer: ID3D12Resource,
     /// Where in `buffer` it begins (the footprints count from there).
     base: u64,
     /// Back in the pool with the last list that names it.
     _piece: Option<crate::pool::StagingPiece>,
-    /// Its bytes.
+    data: *mut u8,
+}
+
+// SAFETY: a D3D12 resource and a mapped pointer to memory of ours.
+unsafe impl Send for Slot {}
+// SAFETY: as above.
+unsafe impl Sync for Slot {}
+
+/// A texture's upload state: the staging buffer(s) laid out as the host
+/// texture's subresources, and what was last detiled.
+pub(crate) struct Staging {
+    /// The buffers an upload can read from. Slot 0 is the only one a texture
+    /// that never changes needs; a texture that changes while a submission
+    /// that copied from it may still be on the card grows a ring of three
+    /// ([`ring`]), keyed by the submission's number.
+    slots: Mutex<Vec<Option<Slot>>>,
+    /// The slot the submission in progress detiled into.
+    selected: std::sync::atomic::AtomicUsize,
+    /// The fence value of the submission that last recorded a copy from each
+    /// slot, and its number (0: none): the proof (`RING_STATS`) and what the
+    /// ring waits for before it writes a slot again.
+    slot_fences: [std::sync::atomic::AtomicU64; 3],
+    slot_submissions: [std::sync::atomic::AtomicU64; 3],
+    /// Its bytes (one slot; a ring's slots are all this size).
     #[cfg(feature = "diagnostics")]
     size: u64,
-    data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     layout: victory_formats::texture::Layout,
@@ -159,6 +179,79 @@ const HOT_FRAMES: u64 = 64;
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
+}
+
+/// Whether a texture that changes gets a ring of three staging buffers, so
+/// that a submission's detiling does not overwrite bytes an earlier
+/// submission's `CopyTextureRegion` may still be reading
+/// (`VICTORY_STAGING_RING=0`: one buffer, as before, and the earlier copy
+/// reads whatever was written under it).
+///
+/// The window exists only when submissions fly ([`crate::host::late`], the
+/// relay): a submission that is waited for has run its copies before the
+/// next one is prepared. With the ring the slot is the submission's number,
+/// modulo three, never a resource address; before a slot is written again
+/// the fence of the submission that last copied from it is waited for.
+/// Static textures never grow past the one buffer; a texture over
+/// [`RING_TEXTURE_MOST`] or a ring over [`RING_MOST`] falls back to the one
+/// buffer and the wait.
+fn ring() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_RING").is_none_or(|v| v != "0"))
+}
+
+/// Whether [`RING_STATS`] is counted (`VICTORY_STAGING_PROOF=0`: not; the
+/// ring still waits where it would otherwise).
+fn proof() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_PROOF").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame line: staging buffers detiled while an earlier
+/// submission that recorded a copy from the same slot was still on the card
+/// (the proof), and how many of those the ring waited for. With the ring off
+/// the first is the race itself; with it on the two are the same, the wait
+/// being what the count made safe.
+pub(crate) static RING_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame line: [`RING_STATS`], taken.
+pub(crate) fn staging_races() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [RING_STATS[0].swap(0, Relaxed), RING_STATS[1].swap(0, Relaxed)]
+}
+
+/// The slots of a ring; a texture that changes every other submission has
+/// two in use of the three ([`ring`]).
+const RING_SLOTS: usize = 3;
+/// A texture bigger than this keeps the one buffer even when it changes:
+/// three of it would be the memory a huge streamed texture already takes.
+const RING_TEXTURE_MOST: u64 = 64 << 20;
+/// All the ring's extra slots together at most ([`RING_EXTRA`]).
+const RING_MOST: u64 = 256 << 20;
+/// The bytes of the extra slots alive (`RING_MOST` bounds it).
+static RING_EXTRA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The submission being prepared: its number among the submissions started,
+/// its fence value (what its signal will be), and whether it is sent ahead.
+/// Set under the submission lock, so a refresh on any of its threads sees
+/// the same three; 0 before the first.
+static SUBMISSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBMISSION_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBMISSION_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A submission is being prepared: its number, its fence value and whether
+/// it is sent ahead (`crate::host::submit`).
+pub(crate) fn submission_begins(number: u64, late: bool, fence: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SUBMISSION.store(number, Relaxed);
+    SUBMISSION_FENCE.store(fence, Relaxed);
+    SUBMISSION_LATE.store(late, Relaxed);
+}
+
+/// The fence value of the submission being prepared (0 outside one).
+pub(crate) fn submission_fence() -> u64 {
+    SUBMISSION_FENCE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -528,8 +621,11 @@ pub(crate) fn live_staging_bytes() -> u64 {
 impl Drop for Staging {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
-        STAGED[0].fetch_sub(1, Relaxed);
-        STAGED[1].fetch_sub(self.bytes, Relaxed);
+        let slots = self.slots.get_mut().unwrap_or_else(|e| e.into_inner());
+        let n = slots.iter().filter(|s| s.is_some()).count() as u64;
+        STAGED[0].fetch_sub(n, Relaxed);
+        STAGED[1].fetch_sub(self.bytes.saturating_mul(n), Relaxed);
+        RING_EXTRA.fetch_sub(self.bytes.saturating_mul(n.saturating_sub(1)), Relaxed);
     }
 }
 
@@ -582,10 +678,11 @@ pub(crate) fn let_go_idle() {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
+            let total = s.total_bytes();
             LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
+            LET_GO[1].fetch_add(total, Relaxed);
             went += 1;
-            bytes += s.bytes;
+            bytes += total;
         }
         keep
     });
@@ -901,10 +998,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.uploaded.store(true, Relaxed);
         return;
     }
-    // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
-    // the list is submitted, after the check that refreshes the staging
-    // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).
-    if prelude_uploads() && !baking {
+    // With `VICTORY_PRELUDE_UPLOADS=1`, or a ring of staging buffers whose
+    // slot must be chosen at the submission (`ring`): whether to upload is
+    // decided when the list is submitted, after the check that refreshes the
+    // staging buffer, and the copy goes on the list's prelude
+    // ([`PreludeUpload`]). A bake is recorded now, as before: its copy is
+    // into slot 0, which its refresh then detiles.
+    if (prelude_uploads() || (ring() && crate::host::late())) && !baking {
         if no_wait() && fill_unlocked() {
             let there = match picking {
                 Some(there) if there != u64::MAX => there,
@@ -937,7 +1037,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
-    record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
+    let Some((source, base)) = staging.source(0) else {
+        return;
+    };
+    record_upload(list, resource, texture, &staging, &source, base);
+    list.upload_recorded(staging.clone());
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -1076,6 +1180,12 @@ impl PreludeUpload {
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
         let texture = &self.copy.texture;
+        let Some((buffer, base)) = self.staging.source(self.staging.selected_slot()) else {
+            return;
+        };
+        // The slot's copy is on its way with this submission: the next use
+        // of the slot waits for its fence before it writes it again.
+        self.staging.note_copy();
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
@@ -1089,11 +1199,11 @@ impl PreludeUpload {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&self.staging.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(&buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: self.staging.base + footprint.Offset,
+                        Offset: base + footprint.Offset,
                         ..*footprint
                     },
                 },
@@ -1468,11 +1578,20 @@ impl Staging {
 
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
+    ///
+    /// The submission number picks the ring's slot ([`ring`]); 0, outside a
+    /// submission (an upload ahead on its own copy queue), always uses slot
+    /// 0.
     pub(crate) fn refresh(&self) {
+        self.refresh_at(SUBMISSION.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// [`Staging::refresh`] for submission `ordinal` (`0`: outside one).
+    pub(crate) fn refresh_at(&self, ordinal: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
-        let read = self.refresh_now();
+        let read = self.refresh_now(ordinal);
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
@@ -1528,14 +1647,14 @@ impl Staging {
     }
 
     /// Returns the bytes of title memory read.
-    fn refresh_now(&self) -> usize {
+    fn refresh_now(&self, ordinal: u64) -> usize {
         let whole = std::time::Instant::now();
-        let read = self.refresh_timed();
+        let read = self.refresh_timed(ordinal);
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         read
     }
 
-    fn refresh_timed(&self) -> usize {
+    fn refresh_timed(&self, ordinal: u64) -> usize {
         let size = self.read;
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1554,7 +1673,7 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                self.detile(read, ordinal, exact);
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1614,13 +1733,13 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
+                return self.refresh_unlocked(last, size, ordinal, exact);
             };
             mapped
         } else if exact && exact_unlocked() {
             match crate::watch::title_memory_reading_now() {
                 Some(mapped) => mapped,
-                None => match self.refresh_exact_unlocked(last, size) {
+                None => match self.refresh_exact_unlocked(last, size, ordinal) {
                     Some(read) => {
                         if read {
                             found_blind(last);
@@ -1658,7 +1777,7 @@ impl Staging {
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
-                self.detile(read);
+                self.detile(read, ordinal, exact);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1684,7 +1803,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.detile(tiled);
+                self.detile(tiled, ordinal, exact);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1701,7 +1820,7 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
+        self.detile(tiled, ordinal, exact);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1714,7 +1833,7 @@ impl Staging {
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+    fn refresh_unlocked(&self, last: &mut Last, size: usize, ordinal: u64, exact: bool) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
@@ -1723,7 +1842,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.detile(read);
+                self.detile(read, ordinal, exact);
             }
             true
         });
@@ -1731,7 +1850,7 @@ impl Staging {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && fill_unlocked() {
-            self.fill(last, size)
+            self.fill(last, size, ordinal, exact)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
@@ -1746,7 +1865,7 @@ impl Staging {
     /// lock would be. `Some(changed)` if read (and detiled if it changed),
     /// `None` if a page was missing: then the refresh waits for the lock
     /// as before.
-    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize) -> Option<bool> {
+    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize, ordinal: u64) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         let mut changed = false;
         let read = with_read(size, |read| {
@@ -1756,7 +1875,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.detile(read);
+                self.detile(read, ordinal, true);
                 changed = true;
             }
             true
@@ -1773,7 +1892,7 @@ impl Staging {
     /// change one page of it) are read when that change is over. If less
     /// was read than was mapped when the upload was recorded, or is mapped
     /// now, the texture's slots are looked at again.
-    fn fill(&self, last: &mut Last, size: usize) -> usize {
+    fn fill(&self, last: &mut Last, size: usize, ordinal: u64, exact: bool) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
         let mut there = 0;
@@ -1789,7 +1908,7 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest(read));
-                self.detile(read);
+                self.detile(read, ordinal, exact);
             }
             got
         });
@@ -1805,8 +1924,17 @@ impl Staging {
         size
     }
 
-    /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
+    /// Detiles `tiled` (the texture's memory) into the staging buffer the
+    /// submission `ordinal` uses ([`Staging::select_slot`]).
+    fn detile(&self, tiled: &[u8], ordinal: u64, exact: bool) {
+        let slot = self.select_slot(ordinal, exact);
+        let data = {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.get(slot).and_then(|s| s.as_ref()).map(|s| s.data)
+        };
+        let Some(data) = data else {
+            return;
+        };
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1841,7 +1969,7 @@ impl Staging {
                 .min(self.bytes.saturating_sub(footprint.Offset) as usize);
             // SAFETY: the subresource's part of the mapped staging buffer.
             let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+                std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), len)
             };
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
@@ -1856,6 +1984,159 @@ impl Staging {
                 return;
             }
         }
+    }
+
+    /// The bytes of every slot (`self.bytes` is one).
+    fn total_bytes(&self) -> u64 {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        self.bytes.saturating_mul(slots.iter().filter(|s| s.is_some()).count() as u64)
+    }
+
+    /// The slot the submission in progress detiled into.
+    fn selected_slot(&self) -> usize {
+        self.selected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `slot`'s buffer and offset in it, kept alive by the `Arc<Staging>`.
+    fn source(&self, slot: usize) -> Option<(ID3D12Resource, u64)> {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = slots.get(slot)?.as_ref()?;
+        Some((slot.buffer.clone(), slot.base))
+    }
+
+    /// The copy of slot `slot` is on its way with the submission in
+    /// progress: its fence is what a later write of the slot waits for.
+    fn note_copy_at(&self, slot: usize) {
+        let fence = submission_fence();
+        let number = SUBMISSION.load(std::sync::atomic::Ordering::Relaxed);
+        if fence == 0 || number == 0 {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        self.slot_fences[slot].store(fence, Relaxed);
+        self.slot_submissions[slot].store(number, Relaxed);
+    }
+
+    /// [`Staging::note_copy_at`] of the slot [`Staging::select_slot`] chose.
+    fn note_copy(&self) {
+        self.note_copy_at(self.selected_slot());
+    }
+
+    /// A list recording the copy from slot 0 (`crate::host::upload_recorded`)
+    /// is sent as submission `number`, whose signal is `fence`: a later write
+    /// of the slot waits for it.
+    pub(crate) fn note_copy_sent(&self, fence: u64, number: u64) {
+        if fence == 0 || number == 0 {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        self.slot_fences[0].store(fence, Relaxed);
+        self.slot_submissions[0].store(number, Relaxed);
+    }
+
+    /// The slot submission `ordinal` writes: its number modulo the ring
+    /// ([`ring`]), with the fence of the submission that last copied from
+    /// that slot waited for first. Slot 0 for a bake (`exact`), a texture
+    /// over [`RING_TEXTURE_MOST`], or one whose extra slot could not be had
+    /// ([`RING_MOST`]); the wait there is what keeps the one buffer right.
+    fn select_slot(&self, ordinal: u64, exact: bool) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ahead = SUBMISSION_LATE.load(Relaxed);
+        let mut slot = if ring() && ahead && !exact && ordinal != 0 && self.bytes <= RING_TEXTURE_MOST {
+            ordinal as usize % RING_SLOTS
+        } else {
+            0
+        };
+        if slot != 0 && !self.ensure_slot(slot) {
+            slot = 0;
+        }
+        let fence = self.slot_fences[slot].load(Relaxed);
+        let was = self.slot_submissions[slot].load(Relaxed);
+        // An earlier submission's copy from this slot may still be on the
+        // card. With the ring off this is the race itself (`RING_STATS[0]`);
+        // with it on, the wait below is what makes the write safe.
+        if ordinal != 0
+            && fence != 0
+            && was != ordinal
+            && crate::host::staging_fence_in_flight(fence)
+        {
+            if proof() {
+                RING_STATS[0].fetch_add(1, Relaxed);
+            }
+            if ring() {
+                crate::host::staging_wait_fence(fence);
+                if proof() {
+                    RING_STATS[1].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        self.selected.store(slot, Relaxed);
+        slot
+    }
+
+    /// Makes `slot` exist if [`RING_MOST`] allows.
+    fn ensure_slot(&self, slot: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.get(slot).is_some_and(|s| s.is_some()) {
+                return true;
+            }
+        }
+        // The bytes first: a slot made after another thread took the last of
+        // `RING_MOST` goes back at once.
+        let Ok(_) = RING_EXTRA.fetch_update(Relaxed, Relaxed, |held| {
+            held.checked_add(self.bytes).filter(|&bytes| bytes <= RING_MOST)
+        }) else {
+            return false;
+        };
+        let made = self.make_slot(slot);
+        let Some(made) = made else {
+            RING_EXTRA.fetch_sub(self.bytes, Relaxed);
+            return false;
+        };
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        while slots.len() <= slot {
+            slots.push(None);
+        }
+        if slots[slot].is_some() {
+            // (Another refresh of this texture got there first; this one
+            // went back to the pool with `made`.)
+            RING_EXTRA.fetch_sub(self.bytes, Relaxed);
+            return true;
+        }
+        slots[slot] = Some(made);
+        STAGED[0].fetch_add(1, Relaxed);
+        STAGED[1].fetch_add(self.bytes, Relaxed);
+        true
+    }
+
+    /// A buffer as big as slot 0, for `slot`.
+    fn make_slot(&self, slot: usize) -> Option<Slot> {
+        let host = host()?;
+        let total = self.bytes;
+        if crate::residency::pressured() && !crate::residency::allow_staging_growth(false) {
+            return None;
+        }
+        let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
+            Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+            None => {
+                if crate::residency::upload_refused() || !crate::residency::allow_staging_growth(false) {
+                    return None;
+                }
+                let (buffer, data) = host.upload_buffer(total)?;
+                (None, buffer, 0, data)
+            }
+        };
+        crate::host::name(&buffer, || {
+            format!("staging ring slot {slot} of {:?}", self.layout.desc)
+        });
+        Some(Slot {
+            buffer,
+            base,
+            _piece: piece,
+            data,
+        })
     }
 }
 
@@ -2290,12 +2571,17 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
-        buffer,
-        base,
-        _piece: piece,
+        slots: Mutex::new(vec![Some(Slot {
+            buffer,
+            base,
+            _piece: piece,
+            data,
+        })]),
+        selected: std::sync::atomic::AtomicUsize::new(0),
+        slot_fences: [const { std::sync::atomic::AtomicU64::new(0) }; 3],
+        slot_submissions: [const { std::sync::atomic::AtomicU64::new(0) }; 3],
         #[cfg(feature = "diagnostics")]
         size: total,
-        data,
         footprints,
         rows,
         layout,
