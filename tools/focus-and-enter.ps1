@@ -1,16 +1,33 @@
-﻿# Focuses the running game window and presses Enter, so an unattended test can
-# leave the title's play menu and reach the world. For test runs only.
+﻿# Focuses the running game window, presses Enter, and verifies it reached the
+# world by reading the run log. One game at a time: -Lock takes tools\game.lock.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\focus-and-enter.ps1 [-Presses 2]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\focus-and-enter.ps1 -Lock
 #
-# Why: the layer hosts the game inside victory*.exe, so the window belongs to
-# that process. A test that only starts the executable stays in the menu unless
-# the window is foreground and Enter is sent -- and a background window cannot
-# be focused by a plain SetForegroundWindow call, hence the AttachThreadInput.
+# Exit codes: 0 = world reached, 2 = no process, 3 = no window, 4 = still in the
+# menu after the presses, 5 = another run holds the lock.
 param(
-    [int]$Presses = 2,
-    [int]$TimeoutSeconds = 180
+    [int]$Presses = 3,
+    [int]$TimeoutSeconds = 180,
+    [switch]$Lock
 )
+
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$lockPath = Join-Path $here 'game.lock'
+$lockStream = $null
+if ($Lock) {
+    for ($try = 0; $try -lt 2 -and -not $lockStream; $try++) {
+        try { $lockStream = [IO.File]::Open($lockPath, 'CreateNew', 'Write', 'None') }
+        catch {
+            if ((Test-Path $lockPath) -and (((Get-Date) - (Get-Item $lockPath).LastWriteTime).TotalMinutes -gt 45)) {
+                Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
+            } else {
+                Write-Output "another run holds $lockPath; wait, do not launch a second game"
+                exit 5
+            }
+        }
+    }
+    if ($lockStream) { $lockStream.Write([Text.Encoding]::ASCII.GetBytes("$PID $(Get-Date -Format o)"), 0, 20) }
+}
 
 Add-Type @'
 using System;
@@ -43,23 +60,24 @@ public static class FZ {
     }, IntPtr.Zero);
     return best;
   }
+  public static void Tap(byte vk) { keybd_event(vk, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(60); keybd_event(vk, 0, 2, UIntPtr.Zero); }
   public static bool Force(IntPtr h) {
+    // The ALT tap is the documented way to make Windows allow a foreground change.
+    Tap(0x12);
     ShowWindow(h, 5); BringWindowToTop(h); SetForegroundWindow(h);
-    uint pid; uint t = GetWindowThreadProcessId(h, out pid);
+    IntPtr fg = GetForegroundWindow();
+    uint fpid; uint ft = fg == IntPtr.Zero ? 0u : GetWindowThreadProcessId(fg, out fpid);
     uint me = GetCurrentThreadId();
-    AttachThreadInput(me, t, true);
-    bool ok = SetForegroundWindow(h);
-    AttachThreadInput(me, t, false);
-    return ok;
-  }
-  public static void Enter() {
-    keybd_event(0x0D, 0, 0, UIntPtr.Zero);
-    System.Threading.Thread.Sleep(80);
-    keybd_event(0x0D, 0, 2, UIntPtr.Zero);
+    if (ft != 0 && ft != me) {
+      AttachThreadInput(me, ft, true);
+      SetForegroundWindow(h);
+      AttachThreadInput(me, ft, false);
+    }
+    System.Threading.Thread.Sleep(200);
+    return GetForegroundWindow() == h;
   }
 }
 '@
-
 
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
 $p = $null
@@ -67,25 +85,36 @@ while (-not $p -and (Get-Date) -lt $deadline) {
     $p = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'victory*' -or $_.ProcessName -like 'game_scarlett*' } | Select-Object -First 1
     if (-not $p) { Start-Sleep -Seconds 2 }
 }
-if (-not $p) { Write-Output "no victory/game process within $TimeoutSeconds s"; exit 2 }
+if (-not $p) { Write-Output "no victory/game process within $TimeoutSeconds s"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 2 }
 
 $h = [IntPtr]::Zero
 while ($h -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline) {
     $h = [FZ]::Best([uint32]$p.Id)
     if ($h -eq [IntPtr]::Zero) { Start-Sleep -Seconds 1 }
 }
-if ($h -eq [IntPtr]::Zero) { Write-Output "no visible window for $($p.ProcessName)"; exit 3 }
+if ($h -eq [IntPtr]::Zero) { Write-Output "no visible window for $($p.ProcessName)"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 3 }
 
-for ($i = 0; $i -lt $Presses; $i++) {
-    [void][FZ]::Force($h)
-    Start-Sleep -Milliseconds 700
-    [FZ]::Enter()
-    Start-Sleep -Seconds 2
-    $fg = [FZ]::GetForegroundWindow()
-    Write-Output "press $($i + 1): foreground=$([bool]($fg -eq $h)) process=$($p.ProcessName)"
+function WorldDrawn {
+    $log = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'victory\logs') -Filter 'riptide-*.log' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime | Select-Object -Last 1
+    if (-not $log) { return $false }
+    $tail = Get-Content $log.FullName -Tail 80 -ErrorAction SilentlyContinue
+    foreach ($line in $tail) {
+        if ($line -match '(\d+) draws/frame' -and [int]$Matches[1] -gt 1000) { return $true }
+    }
+    return $false
 }
 
-# The menu is gone when the log starts printing draws; say what to look for.
-Write-Output "If it stayed in the menu: focus the window once by hand, then re-run; a plain"
-Write-Output "SetForegroundWindow from a background process can be refused by Windows."
-exit 0
+for ($i = 0; $i -lt $Presses; $i++) {
+    $fg = [FZ]::Force($h)
+    Write-Output "press $($i + 1): foreground=$fg"
+    if (-not $fg) { Start-Sleep -Seconds 1; continue }
+    [FZ]::Tap(0x0D)
+    for ($s = 0; $s -lt 8; $s++) {
+        Start-Sleep -Seconds 1
+        if (WorldDrawn) { Write-Output "WORLD REACHED (draws in the log)"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 0 }
+    }
+}
+Write-Output "STILL IN MENU after $Presses presses: do not report numbers from this run"
+if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }
+exit 4
