@@ -624,3 +624,17 @@ whole chain. Guard: print the resolved profile (-Show) before every test.
   VICTORY_WAVE_FOLDED_SKIP=CS_ClusterLightsWorldSpace reverts without a rebuild.
 - **Technique worth keeping**: the forms tool (parity/forms, VICTORY_FORMS) answers
   "which lowering did this program get" offline, with no game run and no re-warm.
+
+### W8: a 2 GB budget for card-resident title-buffer copies (2026-12-01)
+- **Symptom**: 11.0-11.3 GB held at 1440p with RT; black loads under pressure.
+- **Cause/finding**: the card-copy pool had no total cap at all. VICTORY_CARD_BUFFERS_MB is a
+  per-buffer size threshold, not a budget; the 3 GiB "page table" is 49,152 x 64 KiB of title-page
+  copies behind a 393 KB directory, so capping it trades VRAM for zero-reads.
+- **Fix**: VICTORY_CARD_COPIES_MB - a total budget with LRU let-go and re-make; a copy nothing
+  else holds may be let go (strong == 1, no descriptor view, no pending write, no kept writes).
+- **Measurement**: 3,449 -> 1,024 MB at 1,024 (room 8.8 GB) but steady fps fell to **3.5-4.1**
+  because the saving came from copies never made, read over PCIe; at **2,048 MB** the room is
+  **9,728 MB** with steady **10.8-11.3 fps** - the knee. Picture clean at both (screenshot).
+- **Adopted**: daily = lamps + sift + NO_WAIT + VICTORY_CARD_COPIES_MB=2048.
+- **First time under 10 GB at 1440p with RT on.** Caveat: one ~5-minute session; needs a longer run.
+- Issue #14, branch ws/copy-budget (e38a151).
