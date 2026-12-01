@@ -2974,13 +2974,14 @@ type RtSize = (u64, u64, u64, u64);
 static RT_SIZES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<RtSize, u64>>> =
     std::sync::LazyLock::new(Default::default);
 const RT_TARGET: u32 = 1;
+const RT_DEPTH: u32 = 2;
 
 fn rt_stats_on() -> bool {
     std::env::var_os("VICTORY_RT_STATS").is_some_and(|v| v == "1")
 }
 
 fn note_rt(d: &ResourceDesc) {
-    if !rt_stats_on() || d.flags & RT_TARGET == 0 {
+    if !rt_stats_on() || d.flags & (RT_TARGET | RT_DEPTH) == 0 {
         return;
     }
     let bytes = d.width.saturating_mul(d.height as u64).saturating_mul(4);
@@ -2992,7 +2993,7 @@ fn note_rt(d: &ResourceDesc) {
         let mut top: Vec<_> = sizes.iter().map(|(&key, &n)| (n, key)).collect();
         top.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         top.truncate(5);
-        tracing::info!(made, estimated_bytes = total, top = ?top, "render targets made (VICTORY_RT_STATS=1)");
+        tracing::info!(made, estimated_bytes = total, top = ?top, "render targets/depth made (VICTORY_RT_STATS=1)");
     }
 }
 
@@ -3066,12 +3067,12 @@ fn host_texture_as(
         }
         value
     });
-    if !reserved && crate::pool::rt_on() && d.flags & TARGET != 0 && d.sample_count <= 1 {
+    if !reserved && crate::pool::rt_on() && d.flags & (TARGET | DEPTH) != 0 && d.sample_count <= 1 {
         let initial = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
         let clear: *const windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_VALUE =
             clear_value.as_ref().map_or(std::ptr::null(), |v| std::ptr::from_ref(v).cast());
         if let Some(t) = unsafe { crate::pool::texture_rt(&host.device, (&raw const d).cast(), initial, clear) } {
-            crate::host::name(&t, || format!("render target {}x{} f{} in a block (VICTORY_RT_POOL=1)", d.width, d.height, d.format));
+            crate::host::name(&t, || format!("render target/depth {}x{} f{} in a block (VICTORY_RT_POOL=1)", d.width, d.height, d.format));
             return Some(t);
         }
     }

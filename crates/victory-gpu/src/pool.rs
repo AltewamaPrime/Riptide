@@ -530,7 +530,7 @@ pub(crate) fn rt_log() {
         )
     };
     tracing::info!(
-        "render-target blocks: {blocks} of {} MB, {} MB held, {} MB free, {} MB resting, {empty} empty; {} pieces taken again; {} aliasing barriers (VICTORY_RT_POOL=1)",
+        "render-target/depth blocks: {blocks} of {} MB, {} MB held, {} MB free, {} MB resting, {empty} empty; {} pieces taken again; {} aliasing barriers (VICTORY_RT_POOL=1)",
         texture_block() >> 20,
         RT_HELD.load(Ordering::Relaxed) >> 20,
         free >> 20,
