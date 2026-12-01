@@ -843,3 +843,36 @@ automation's focus step failed twice ("no visible window"), and its key presses 
 that a human had to start is still a valid measurement, but the harness must not report it as
 unattended. To fix: wait for the window to exist before pressing, and press again on a timeout
 instead of giving up.
+
+## 2026-12-02 - constants-once, second attempt: still not scene-matched
+
+Re-ran the A/B with the fixed focus script (same binary, same save, standing), because the first
+pair had an unfocused window and its fps half was never valid.
+
+```
+const0: draws a frame: 7222 in 141.6 ms (prep 138.5, tables 115.8: views 8.82, words 1.97)
+const0: draws a frame: 9352 in 165.3 ms (prep 161.6, tables 136.0: views 8.13, words 1.12)
+const0: draws a frame: 8943 in 149.2 ms (prep 145.6, tables 124.0: views 7.94, words 0.96)
+const1: draws a frame: 5505 in 116.4 ms (prep 113.3, tables 91.4: views 10.07, words 1.63)
+       constants: 16494 fills, 13316 skipped
+const1: draws a frame: 5530 in 113.1 ms (prep 110.3, tables 90.8: views 9.84, words 1.52)
+       constants: 16516 fills, 13316 skipped
+const1: draws a frame: 5684 in 128.5 ms (prep 125.2, tables 106.0: views 10.18, words 3.23)
+       constants: 17115 fills, 13908 skipped
+```
+
+The switch fires exactly as designed - **81 % of fills collapse** - and the two runs sat at
+different loads: 7,200-9,350 draws in the first, 5,500-5,680 in the second. That is not one
+variable changing, so the fps half is not quoted. Per draw it cannot be rescued either: fixed cost
+spread over half the draws makes per-draw numbers look worse at lower draw counts by construction.
+
+Verdict unchanged and now on two attempts: **mechanism verified, no gain claimed, switch off**. The
+fills were never the wall - the census (11,857 of 58,582 records) and the split (make is where the
+time is) both said so before the port.
+
+### The harness problem this exposes
+
+Our A/B protocol names a draw band and both runs failed it. What is missing is not a counter but a
+*scene lock*: start from the same save, sample a fixed window (say the first 30 s after the world is
+drawn), and **refuse the comparison** when the two draw bands differ by more than 10 %. That is now
+the first item on the harness work list, ahead of any new metric.
