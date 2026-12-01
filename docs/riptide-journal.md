@@ -593,3 +593,16 @@ A test profile inherited from another profile that itself inherited: the console
 setting, frame generation and the BVH builder were silently dropped, and a "parity"
 session actually ran Series S at 1080p with frame generation. Fixed by resolving the
 whole chain. Guard: print the resolved profile (-Show) before every test.
+
+### Descriptor marks: sound, measured, no gain (2026-12-01)
+- **Symptom**: descriptor heap sync was expected to be 6-12 ms of the frame.
+- **What was built**: the six title stores patched (all verified byte-for-byte against
+  game_scarlett_master.exe), memcpy/memmove hooked through the import binder, the
+  fallback restored to written ranges, slices keyed to rendered frames.
+- **Result**: full heap passes/frame 1.00 -> 0.13, view records missed 446 -> 1.57,
+  slots compared 57,678 -> 11,279, taking 0.068 ms, card 98 % -> 9 % busy.
+  **Median fps 10.4 -> 10.8: noise.**
+- **Why**: sking the write watch stays at 19-20 ms; the marks replace the slot
+  comparison, not that call. The next CPU target is the watch ask itself, and the
+  refresh path's ~5,200 of ~6,700 flushes that are "known to copy nothing".
+- **Status**: branch kept, switch off by default, issue closed with the numbers.

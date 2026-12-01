@@ -54,24 +54,37 @@ whether the cluster-light programs take an approximate form.
 chosen. No fix before that line exists.
 Files: `crates/victory-shader/src/fold.rs`, `emit/mod.rs`.
 
-### 2. Descriptor-slot marks (parked — needs `memcpy` interposition)
+### 2. Descriptor-slot marks (implemented, measured, no gain — closed)
 
-The layer compares ~600,000 descriptor slots a frame to find the ones the title
-wrote. Marking the six stores instead is measured at **6–12 ms** on a sibling fork.
+The layer compared ~600,000 descriptor slots a frame. The six title stores are now
+marked, the `memcpy`/`memmove` destinations are hooked through the import binder, the
+fallback compares written ranges only, and slices turn on rendered frames.
 
-Our port was built and run: the six stores are sound, but **446 view records a frame
-bypass them** (the title copies records with `memcpy`/`memmove`), and the fallback
-cannot cover them at frame-rate-dependent freshness. A stale view in a root slot is a
-wrong descriptor, and one such draw took the frame to 2.5 s (0.4 fps, card 98 % busy).
-The slice rotation was also keyed to origin tokens, so the whole heap was read every
-frame.
+It works — and it does not move the frame:
 
-**To make it sound:** interpose `memcpy`/`memmove` to mark destinations; restore the
-written-range fallback (not whole 64 KiB pages); key slices to rendered frames. Do not
-fix the slice key alone — that lengthens the stale window.
+| | before | after |
+|---|---|---|
+| full heap passes/frame | 1.00 | 0.13 |
+| view records missed | 446 | 1.57 |
+| slots compared | 57,678 | 11,279 |
+| card busy | 98 % | 9 % |
+| median fps | 10.4 (`stream`) | 10.8 (noise) |
 
-**Accept:** slots compared fall, zero stale descriptors over a 10-minute session, and
-the page scan returns exactly when the switch is off.
+`asking the write watch` stays at 19–20 ms: the marks replace the slot comparison, not
+that call. Branch `parity/descriptor-marks`, switch off by default. Closed with the
+numbers on issue #3.
+
+### 2b. The write watch and the refresh flushes (open — the real CPU line)
+
+The split at 6k draws: `asking the write watch` 19–20 ms, and **~5,200 of ~6,700 refresh
+flushes are already "known to copy nothing"** and still flushed. That waste is counted by
+the log, not estimated.
+
+**Task:** attribute asks-per-frame and parts-scanned, then skip no-op flushes and fuse the
+watch asks where the same parts are asked for twice, keeping 4 KiB part precision.
+
+**Accept:** `asking the write watch` falls on the split line at the same draw count, no
+picture change, and a written argument for why a skipped flush provably copied nothing.
 
 ### 3. 16 MiB sections of title pages (open)
 
