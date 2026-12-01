@@ -8380,26 +8380,44 @@ impl HostList {
             copying.insert(key, COPY_DEST);
         }
         // Placed render targets: an aliasing barrier before anything this
-        // list does with them, and a discard where one is first made
-        // (D3D12 requires a placed RT to be initialized before other use).
-        let mut rt_discard: Vec<ID3D12Resource> = Vec::new();
-        for (_, (_, _, copy)) in states.iter() {
-            if !crate::pool::rt_pooled(&copy.texture) {
-                continue;
-            }
-            if !copy.aliased.swap(true, Ordering::Relaxed) {
-                aliasing.push(crate::host::alias(&copy.texture));
-            }
-            if !copy.initialized.swap(true, Ordering::Relaxed) {
-                rt_discard.push(copy.texture.clone());
+        // list does with them; where one is first made, a transition to the
+        // state DiscardResource requires (RENDER_TARGET or DEPTH_WRITE), the
+        // discard, then the transition to the list's first-use state.
+        let mut rt_discard: Vec<std::sync::Arc<crate::resource::HostTexture>> = Vec::new();
+        let mut rt_init = std::collections::HashSet::new();
+        if crate::pool::rt_on() {
+            for (key, (_, _, copy)) in states.iter() {
+                if !crate::pool::rt_pooled(&copy.texture) {
+                    continue;
+                }
+                if !copy.aliased.swap(true, Ordering::Relaxed) {
+                    aliasing.push(crate::host::alias(&copy.texture));
+                }
+                if !copy.initialized.swap(true, Ordering::Relaxed) {
+                    rt_discard.push(copy.clone());
+                    rt_init.insert(*key);
+                }
             }
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+        let mut before_discard: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        let mut after_discard: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        for (key, (first, last, copy)) in states.iter() {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = if copying.is_empty() { real } else { copying.get(key).copied().unwrap_or(real) };
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
+            if rt_init.contains(key) {
+                let writable = copy.discard_state();
+                if real != writable.0 as u32 {
+                    before_discard.push(transition(&copy.texture, host_state(real), writable));
+                }
+                if writable.0 as u32 != *first {
+                    after_discard.push(transition(&copy.texture, writable, host_state(*first)));
+                }
+                continue;
+            }
+            if real != *first {
+                barriers.push(transition(&copy.texture, host_state(real), host_state(*first)));
+            }
+        }
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && aliasing.is_empty() && rt_discard.is_empty() {
             return None;
         }
@@ -8419,6 +8437,15 @@ impl HostList {
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
+                if !before_discard.is_empty() {
+                    list.ResourceBarrier(&before_discard);
+                }
+                for copy in &rt_discard {
+                    list.DiscardResource(Some(&copy.texture), None);
+                }
+                if !after_discard.is_empty() {
+                    list.ResourceBarrier(&after_discard);
+                }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -8430,9 +8457,6 @@ impl HostList {
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
-                }
-                for texture in &rt_discard {
-                    list.DiscardResource(Some(texture), None);
                 }
                 list.Close()
             })

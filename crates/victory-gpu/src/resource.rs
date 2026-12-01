@@ -2788,6 +2788,17 @@ impl HostTexture {
 
     /// A texture made without memory of its own (`crate::tiles`): counted
     /// as a host texture of no bytes.
+    /// The state a placed render target must be in for DiscardResource:
+    /// DEPTH_WRITE for a depth target, RENDER_TARGET otherwise.
+    pub(crate) fn discard_state(&self) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+        if self.flags & 2 != 0 {
+            D3D12_RESOURCE_STATE_DEPTH_WRITE
+        } else {
+            D3D12_RESOURCE_STATE_RENDER_TARGET
+        }
+    }
+
     fn new_tiled(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
