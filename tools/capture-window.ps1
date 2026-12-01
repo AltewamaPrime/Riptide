@@ -48,14 +48,17 @@ public static class CW {
 '@
 
 function Save-Window([string]$path) {
+    # Write-Host, not Write-Output: anything a PowerShell function writes becomes
+    # part of its return value, and a returned line reads as success - which is how
+    # four failed captures went unnoticed while the loop carried on.
     $p = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like $Process } | Select-Object -First 1
-    if (-not $p) { Write-Output 'no game process'; return $false }
+    if (-not $p) { Write-Host 'no game process'; return $false }
     $h = [CW]::Largest([uint32]$p.Id)
-    if ($h -eq [IntPtr]::Zero) { Write-Output 'no visible window'; return $false }
+    if ($h -eq [IntPtr]::Zero) { Write-Host 'no visible window'; return $false }
     $r = New-Object CW+RECT
     $null = [CW]::GetClientRect($h, [ref]$r)
     $w = $r.R - $r.L; $ht = $r.B - $r.T
-    if ($w -le 0 -or $ht -le 0) { Write-Output 'empty window'; return $false }
+    if ($w -le 0 -or $ht -le 0) { Write-Host 'empty window'; return $false }
     $pt = New-Object CW+POINT
     $null = [CW]::ClientToScreen($h, [ref]$pt)
     $bmp = New-Object System.Drawing.Bitmap($w, $ht)
@@ -66,10 +69,10 @@ function Save-Window([string]$path) {
     $g.ReleaseHdc($dst)
     $null = [CW]::ReleaseDC([IntPtr]::Zero, $src)
     $g.Dispose()
-    if (-not $ok) { $bmp.Dispose(); Write-Output 'BitBlt failed'; return $false }
+    if (-not $ok) { $bmp.Dispose(); Write-Host 'BitBlt failed'; return $false }
     $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
     $bmp.Dispose()
-    Write-Output ("{0}  {1}x{2}" -f $path, $w, $ht)
+    Write-Host ("{0}  {1}x{2}" -f $path, $w, $ht)
     return $true
 }
 
@@ -77,7 +80,7 @@ if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDi
 $stamp = Get-Date -Format 'HHmmss'
 for ($i = 1; $i -le $Count; $i++) {
     $path = Join-Path $OutDir ('{0}-{1}-{2:d2}.png' -f $Prefix, $stamp, $i)
-    if (-not (Save-Window $path)) { exit 3 }
+    if (-not (Save-Window $path) -or -not (Test-Path $path)) { Write-Host ("could not save {0}" -f $path); exit 3 }
     if ($i -lt $Count -and $EverySeconds -gt 0) { Start-Sleep -Seconds $EverySeconds }
 }
 exit 0
