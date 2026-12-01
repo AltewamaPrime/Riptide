@@ -12,7 +12,11 @@ param(
     [Parameter(Position = 0)][string[]]$Log,
     [string[]]$Compare,
     [string[]]$Label,
-    [int]$MinDraws = 500
+    [int]$MinDraws = 500,
+    # Seconds of accepted frames to drop after the first one: entering the world
+    # and the first streaming pass read as frames, and they are minutes of
+    # 300 ms frames that no scene repeats. 0 keeps everything, as before.
+    [int]$WarmupSeconds = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,7 +79,7 @@ $reRoom = [regex]'the texture queue''s room: (?<used>\d+) MB in use - (?<free>\d
 $reProfile = [regex]'^# profile=(?<profile>\S+)'
 
 function Measure-Log {
-    param([string]$Path, [string]$Label, [int]$MinDraws)
+    param([string]$Path, [string]$Label, [int]$MinDraws, [int]$WarmupSeconds)
 
     $full = (Resolve-Path -LiteralPath $Path).ProviderPath
     $fps = New-Object System.Collections.Generic.List[double]
@@ -95,6 +99,8 @@ function Measure-Log {
     $excluded = 0
     $belowFloor = 0
     $unmatched = 0
+    $warmupSkipped = 0
+    $firstAccepted = $null
     $splitParts = @()
     $queueMs = New-Object System.Collections.Generic.List[double]
     $profile = $null
@@ -124,10 +130,21 @@ function Measure-Log {
                     } elseif ($frameDraws -lt $MinDraws) {
                         $belowFloor++
                     } else {
-                        $fps.Add((Get-Num $m.Groups['fps'].Value))
-                        $ms.Add((Get-Num $m.Groups['ms'].Value))
-                        $prep.Add((Get-Num $m.Groups['prep'].Value))
-                        $draws.Add($frameDraws)
+                        $warm = $false
+                        if ($WarmupSeconds -gt 0 -and $line.Length -ge 19) {
+                            try { $t = [datetime]::ParseExact($line.Substring(0, 19), 'yyyy-MM-ddTHH:mm:ss', $inv) } catch { $t = $null }
+                            if ($null -ne $t) {
+                                if ($null -eq $firstAccepted) { $firstAccepted = $t }
+                                elseif (($t - $firstAccepted).TotalSeconds -lt $WarmupSeconds) { $warm = $true }
+                            }
+                        }
+                        if ($warm) { $warmupSkipped++ }
+                        else {
+                            $fps.Add((Get-Num $m.Groups['fps'].Value))
+                            $ms.Add((Get-Num $m.Groups['ms'].Value))
+                            $prep.Add((Get-Num $m.Groups['prep'].Value))
+                            $draws.Add($frameDraws)
+                        }
                     }
                 } else {
                     # Keep the frame if only the long tail has changed shape; drop the hitch
@@ -235,6 +252,7 @@ function Measure-Log {
         Used          = $fps.Count
         Excluded      = $excluded
         BelowFloor    = $belowFloor
+        WarmupSkipped = $warmupSkipped
         Unmatched     = $unmatched
         MedianFps     = Get-Median $fpsSorted
         P10Fps        = Get-Pct $fpsSorted 0.1
@@ -278,6 +296,9 @@ function Show-Log($r) {
         Write-Host ('  excluded     {0} frames below {1} draws (menu/loading)' -f $r.BelowFloor, $MinDraws)
     } else {
         Write-Host ('  excluded     {0} frames below 0 draws (floor off: menu-only measurement)' -f $r.BelowFloor)
+    }
+    if ($WarmupSeconds -gt 0) {
+        Write-Host ('  warm-up      {0} frames dropped in the first {1} s after the world (entering, first streaming pass)' -f $r.WarmupSkipped, $WarmupSeconds)
     }
 
     $split = ''
@@ -469,7 +490,7 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
         Write-Host ('refusing: no such log: {0}' -f $p)
         exit 2
     }
-    $results += Measure-Log -Path $p -Label $Label[$i].Trim() -MinDraws $MinDraws
+    $results += Measure-Log -Path $p -Label $Label[$i].Trim() -MinDraws $MinDraws -WarmupSeconds $WarmupSeconds
 }
 
 # Below this many samples a median is one or two frames wearing a number. Refuse rather
