@@ -1084,3 +1084,43 @@ Why this matters: the gate was "can we feed a BLAS at all". Answer yes, with 2.3
 an exact proof. M1 (one static BLAS at load) is now unblocked, and the walker that produced this is
 the same tool that feeds the real-data test corpus and the byte accounting in
 `docs/riptide-bvh-spillovers.md`.
+
+## 2026-12-02 - two A/Bs: the cache works but does not pay, and the indirect merge never joins
+
+### Descriptor cache (VICTORY_DESC_CACHE)
+
+Same binary, same save, ~5,800-6,300 draws:
+
+```
+dcache0: draws a frame: 6242 in 109.9 ms (prep 107.2, tables 91.1: views 8.70, words 0.94)
+dcache1: draws a frame: 5826 in 105.5 ms (prep 102.9, tables 87.4: views 8.83, words 1.17)
+dcache1: descriptor cache: 1641 hits, 0 misses (100 % had the bytes), 0 evicted a frame;
+         0.18 us a hit; 262144 KB held in 351 records, 0 KB of it only here (peak 268224 KB)
+```
+
+The mechanism works perfectly: 100 % hits, 0.18 us a hit against a 1.32 us make. That removes 1,641
+makes a frame, about 1.8 ms of a ~90 ms frame - 2 %. Per draw: dcache0 14.7-15.2 us, dcache1
+14.8-15.0 us. No change, because 2 % is under our own noise floor.
+
+The memory is better than feared: the 262 MB it names is **0 KB held only by the cache** - every copy
+it points at was already alive. A free 2 % we cannot measure, not a trade.
+
+Verdict: works as designed, **not credited, switch off**. It stays as a component: if a future change
+raises the make count or lowers the frame, 2 % stops being noise.
+
+### Indirect merge (VICTORY_INDIRECT_MERGE)
+
+```
+imerge0: indirect executions per frame: 11090, 0 could join (now off), 0 joined
+imerge1: indirect executions per frame: 11598, 0 could join (now on), 0 joined
+```
+
+**With the switch on, zero pairs satisfy its preconditions.** The title issues ~11k indirect executions
+a frame and not one of them is followed by another that shares its pipeline, its kind, and has no
+intervening call. Batching the draws into one ExecuteIndirect is not available at this layer - not
+because the code is wrong, but because the stream is not shaped that way.
+
+That matters beyond the switch: it is direct evidence that the native path's advantage is not
+"batching" as a bolt-on. Zettrox's M4 works because the renderer owns the stream; at the translator's
+layer the stream arrives already separated. You cannot join what the title did not put next to each
+other.
