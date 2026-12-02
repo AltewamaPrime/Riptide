@@ -1,4 +1,14 @@
-﻿# Focuses the running game window, presses Enter, and verifies it reached the
+# Focuses the running game window, presses Enter, and verifies it reached the
+#
+# KNOWN LIMIT, measured 2026-12-02: this title reads **raw input** and ignores every
+# kind of injected input - keybd_event, SendInput with scan codes, SendInput with VK,
+# and PostMessage of WM_KEYDOWN to its window. Four runs sat at the menu proving it.
+# SetForegroundWindow on the game also returns false from a background process, and
+# GetFocus() is 0 from ours, so the failure looks like "pressed, nothing happened".
+# Consequence: ONE PHYSICAL PRESS is required to leave the menu, every launch. This
+# script still focuses the window and presses (harmless, and it works on builds that
+# do accept input), but do not build a workflow that assumes it can enter alone:
+# wait for a human instead of timing out, and say so.
 # world by reading the run log. One game at a time: -Lock takes tools\game.lock.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\focus-and-enter.ps1 -Lock
@@ -48,6 +58,51 @@ public static class FZ {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, INPUT[] p, int cb);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }  /// Some titles read raw input and ignore injected device input entirely, but still
+  /// pump their window messages. Posting WM_KEYDOWN/WM_KEYUP to the window costs
+  /// nothing and covers that case; duplicates at a title screen are harmless.
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static void PostKey(IntPtr h, int vk) {
+    PostMessage(h, 0x0100, (IntPtr)vk, (IntPtr)0x001C0001);
+    System.Threading.Thread.Sleep(60);
+    PostMessage(h, 0x0101, (IntPtr)vk, unchecked((IntPtr)(int)0xC01C0001));
+  }
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+  /// A window can be foreground and still not have keyboard focus (a child or a
+  /// focused-control change). One click at the client centre settles both, and on
+  /// a title screen a click is a "press" of its own.
+  public static void ClickCenter(IntPtr h) {
+    RECT r; GetClientRect(h, out r);
+    POINT p; p.X = (r.R - r.L) / 2; p.Y = (r.B - r.T) / 2;
+    ClientToScreen(h, ref p);
+    SetCursorPos(p.X, p.Y);
+    System.Threading.Thread.Sleep(150);
+    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(60);
+    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(150);
+  }
+  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  // 40 bytes on x64: the type dword, four bytes of padding, then the 32-byte union.
+  [StructLayout(LayoutKind.Explicit, Size = 40)] public struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public KEYBDINPUT ki; }
+  /// A game that reads raw input ignores keybd_event; SendInput goes through the
+  /// same stack the keyboard driver uses, with a scan code (games read those).
+  public static bool TapScan(ushort scan) {
+    INPUT[] a = new INPUT[2];
+    a[0].type = 1; a[0].ki.wVk = 0; a[0].ki.wScan = scan; a[0].ki.dwFlags = 0x0008;
+    a[1].type = 1; a[1].ki.wVk = 0; a[1].ki.wScan = scan; a[1].ki.dwFlags = 0x0008 | 0x0002;
+    if (SendInput(2, a, 40) != 2) {
+      // Fall back to the old route rather than pressing nothing.
+      keybd_event(scan == 0x1C ? (byte)0x0D : (byte)0x20, 0, 0, UIntPtr.Zero);
+      System.Threading.Thread.Sleep(60);
+      keybd_event(scan == 0x1C ? (byte)0x0D : (byte)0x20, 0, 2, UIntPtr.Zero);
+      return false;
+    }
+    return true;
+  }
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
@@ -64,21 +119,39 @@ public static class FZ {
     }, IntPtr.Zero);
     return best;
   }
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern bool SetFocus(IntPtr h);
+  static readonly IntPtr TOPMOST = new IntPtr(-1);
+  static readonly IntPtr NOTOPMOST = new IntPtr(-2);
   public static void Tap(byte vk) { keybd_event(vk, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(60); keybd_event(vk, 0, 2, UIntPtr.Zero); }
+  /// Windows refuses a foreground change from a process that is not foreground and has
+  /// received no input (SetForegroundWindow returns false, which is what we saw). The ALT
+  /// tap is the documented unlock; attaching to the *target* thread is what moves focus;
+  /// restore and topmost-first, because a covered or minimised window cannot take it.
   public static bool Force(IntPtr h) {
-    // The ALT tap is the documented way to make Windows allow a foreground change.
     Tap(0x12);
-    ShowWindow(h, 5); BringWindowToTop(h); SetForegroundWindow(h);
-    IntPtr fg = GetForegroundWindow();
-    uint fpid; uint ft = fg == IntPtr.Zero ? 0u : GetWindowThreadProcessId(fg, out fpid);
+    ShowWindow(h, 9);
+    SetWindowPos(h, TOPMOST, 0, 0, 0, 0, 0x0001 | 0x0002);
+    SetWindowPos(h, NOTOPMOST, 0, 0, 0, 0, 0x0001 | 0x0002);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
     uint me = GetCurrentThreadId();
-    if (ft != 0 && ft != me) {
-      AttachThreadInput(me, ft, true);
+    uint tpid; uint target = GetWindowThreadProcessId(h, out tpid);
+    if (target != 0 && target != me) {
+      AttachThreadInput(me, target, true);
       SetForegroundWindow(h);
-      AttachThreadInput(me, ft, false);
+      SetFocus(h);
+      AttachThreadInput(me, target, false);
     }
-    System.Threading.Thread.Sleep(200);
-    return GetForegroundWindow() == h;
+    System.Threading.Thread.Sleep(250);
+    bool ok = GetForegroundWindow() == h;
+    if (!ok) {
+      Tap(0x12);
+      SetForegroundWindow(h);
+      System.Threading.Thread.Sleep(200);
+      ok = GetForegroundWindow() == h;
+    }
+    return ok;
   }
 }
 '@
@@ -138,11 +211,16 @@ for ($i = 0; $i -lt $Presses; $i++) {
     if (-not $fg) { continue }
     # The intro goes: Enter (start), then the "press A/Enter to play" prompt a
     # little later; a Space also dismisses it. Send all three before waiting.
-    [FZ]::Tap(0x0D)
+    [FZ]::ClickCenter($h)
+    $null = [FZ]::TapScan(0x1C)
+    [FZ]::PostKey($h, 13)
     Start-Sleep -Seconds 2
-    [FZ]::Tap(0x20)
+    $null = [FZ]::TapScan(0x39)
+    [FZ]::PostKey($h, 32)
     Start-Sleep -Seconds 2
-    [FZ]::Tap(0x0D)
+    [FZ]::ClickCenter($h)
+    $null = [FZ]::TapScan(0x1C)
+    [FZ]::PostKey($h, 13)
     for ($s = 0; $s -lt 20; $s++) {
         Start-Sleep -Seconds 1
         if (WorldDrawn) { Write-Output "WORLD REACHED (draws in the log)"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 0 }
