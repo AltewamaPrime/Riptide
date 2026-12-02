@@ -25,6 +25,24 @@ its output differs from the previous frame's. That is the gap the unpacking clos
 
 ## Spillover 1 — rebuilds that rebuild nothing
 
+> **Checked against the code, 2026-12-02: the count is worth a day, the skip is a trap at this layer.**
+> "dispatches that build" counts calls to `memory::ready` (`memory.rs:965`), not GPU dispatches; it
+> includes *any* raw-address writer (`draw.rs:2109-2119`), and it counts attempts whose bind later
+> fails, so ~300 is an upper bound.
+>
+> What a cheap "same as last frame" counter can see is `(shader, root constants, written UAV ranges,
+> dispatch size)`. What actually decides a rebuild's output is invisible to that tuple: instance
+> descriptions written by the CPU into upload memory at the same address every frame (`list.rs:1714`),
+> raw pointers taken from memory at run time (`memory.rs:26`), buffer atomics and counters
+> (`draw.rs:2395`), inter-stage ordering through memory, and the refit that uses the previous output
+> as input (`docs/fork-ray-tracing.md:25`). There is also no 1:1 map from dispatch to structure: one
+> dispatch writes several UAVs, and several stages can write one structure (`pipeline.rs:241`).
+>
+> So: **instrument the count** (it says how much of the ~300 is literal repetition), and if it is high,
+> the follow-up is per-structure dependency tracking **from the unpacked format (M0)** — not a skip
+> here. Skipping at this layer would show as stale shadows or a frozen sun, i.e. a picture defect, and
+> we would not be able to attribute it.
+
 **Question:** of those ~300 dispatches, how many produce the same structure as last frame?
 
 **Why it could pay:** the GPU is 84 % busy in our frame, and ~300 compute dispatches are part of what
