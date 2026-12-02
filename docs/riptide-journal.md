@@ -993,3 +993,11 @@ profile table and the question stays open until the same wall is looked at with 
 
 Appending rather than editing the paragraph above, because the record is append-only - but anyone
 reading it should take this entry as the truth and the one above as a mistake.
+
+## 2026-12-02 - depth twin barrier, settled for real
+
+Barrier **on**: no dark blocky patches. Barrier **off** (lamps, same exe): no dark blocky patches
+either. The maintainer looked at the same walls both ways. So the switch has nothing to prove and it
+is out of the profile table, archived with that sentence in the file.
+
+This corrects the earlier entry that said the same thing on half the evidence. Both arms were run.
