@@ -1128,3 +1128,45 @@ other.
 Independently re-run by the maintainer on the same dump, after the report:
 `arena_scan --validate 0xcc7b80100 5000` -> 36,025 mapped pages, 37 arenas, 2.31 GiB; 360 triangles;
 **5,000 rays, 0 mismatches, 0 both-miss, worst relative t error 0**. The gate reproduces.
+
+## 2026-12-02 - M1: a static BLAS, and the whole world fits in 65 MiB
+
+Retail DXR on the actual card (no preview, no Developer Mode), standalone example, dumped triangles.
+
+Device: **RTX 5070, 11.66 GiB**, D3D12_OPTIONS5.RaytracingTier = **1.2** (raw 12 - the windows
+crate only declares up to 1.1, so the match is on the raw value). DXR present.
+
+Per structure, compacted, with 1,000 RayQuery rays checked against the CPU oracle:
+
+| structure | triangles | build median | compacted | rays | mismatch |
+|---|---:|---:|---:|---:|---:|
+| `0xc89000100` | 12,949 | 0.352 ms | 330,368 B | 1,000 | **0** |
+| `0xcc7b80100` | 360 | 0.182 ms | 9,088 B | 1,000 | **0** |
+| `0xcfedd4100` | 477 | 0.217 ms | 16,000 B | 1,000 | **0** |
+
+**The whole captured static world**, every non-packed bottom-level structure built once:
+
+```
+2,196 built (211 empty), 2,319,810 triangles (79.64 MiB of vertices)
+prebuild 143.22 MiB -> compacted 65.47 MiB (45.7 %)
+largest scratch 0.56 MiB; 1,482.6 ms total, 0.627 ms median, 14.176 ms max; 29.59 B/triangle
+```
+
+That is **two 1440p RGBA16F render targets** for the entire static world. The memory objection to
+hardware ray tracing is gone, measured rather than argued.
+
+### The trap worth recording
+An acceleration structure must be **created** in
+`D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE` with `ALLOW_UNORDERED_ACCESS` and never
+transitioned into it; scratch is created in `UNORDERED_ACCESS`; reads are synchronized with a **UAV
+barrier**, not a transition. Creating them in `COMMON` and transitioning returns `E_INVALIDARG`
+from `Close()` with nothing in the log - the kind of failure that costs a day if it is not written
+down. `ALLOW_COMPACTION` also changes the prebuild numbers (result and scratch both grow slightly).
+
+### Not verified
+The 270 still-packed structures (no geometry in the dump), a world TLAS or district grouping, any
+traversal *performance* (the rays are a correctness check), refit, and any integration with the layer.
+
+Next is M2: one translated trace program on `RayQuery` against this BLAS, compared with the emulated
+path on the same captured frame **with GPU milliseconds on both sides**. M1 says the structure is
+cheap; M2 says whether the traversal is.
