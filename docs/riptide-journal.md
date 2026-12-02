@@ -1124,3 +1124,7 @@ That matters beyond the switch: it is direct evidence that the native path's adv
 "batching" as a bolt-on. Zettrox's M4 works because the renderer owns the stream; at the translator's
 layer the stream arrives already separated. You cannot join what the title did not put next to each
 other.
+
+Independently re-run by the maintainer on the same dump, after the report:
+`arena_scan --validate 0xcc7b80100 5000` -> 36,025 mapped pages, 37 arenas, 2.31 GiB; 360 triangles;
+**5,000 rays, 0 mismatches, 0 both-miss, worst relative t error 0**. The gate reproduces.
