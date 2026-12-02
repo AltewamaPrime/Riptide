@@ -3446,11 +3446,60 @@ impl<'a> Lower<'a> {
     /// descriptor holds more in the second dword, the stride from bit 16
     /// up; code that takes the address masks those away.)
     fn view_address(&mut self, site: Site) -> Option<(V, V)> {
-        use super::shader::USER_VIEW_ADDRESS;
+        use super::shader::{USER_VIEW_ADDRESS, USER_VIEW_ADDRESS_INDEXED};
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
+        if !matches!(rp.root, RootType::Table | RootType::ResourceHeap) || a.offset % 32 != 0 {
             return None;
+        }
+        // A descriptor picked from the view heap by an index the shader
+        // computes: the host keeps the address of every buffer view by
+        // heap slot, and the shader reads the pair it needs. The five
+        // shadow-mask trace programs read a structure's address this way.
+        if a.dynamic.is_some() {
+            if rp.root == RootType::ResourceHeap {
+                let slot = self.heap_index(site, 0, false).ok()?;
+                let c = self.cur;
+                let last = self.s.m.i32(super::shader::SLOT_VIEW_ADDRESSES_COUNT - 1);
+                let slot = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[slot, last]);
+                self.s.m.tag(slot, Tag::Clamp);
+                let three = self.s.m.i32(3);
+                let byte = self.s.m.bin(c, Bin::Shl, slot, three);
+                let h = self.s.root_srv_handle(super::shader::SLOT_VIEW_ADDRESSES);
+                let iu = self.s.m.undef(self.s.t.i32);
+                let mask = self.s.m.i8(3);
+                let align = self.s.m.i32(4);
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                let lo = self.s.m.extract(c, r, 0);
+                let hi = self.s.m.extract(c, r, 1);
+                let lo = self.as_int(lo);
+                let hi = self.as_int(hi);
+                return Some((lo, hi));
+            }
+            let at = self
+                .x
+                .res
+                .root_indexed_views
+                .iter()
+                .position(|v| v.load == site && v.table_slot == rp.slot)?;
+            let lo = self.host_word(
+                RootType::Other(USER_VIEW_ADDRESS_INDEXED),
+                rp.slot,
+                at as u32,
+            );
+            let hi = self.host_word(
+                RootType::Other(USER_VIEW_ADDRESS_INDEXED + 1),
+                rp.slot,
+                at as u32,
+            );
+            return Some((lo, hi));
         }
         let dword = a.offset / 4;
         let used = self

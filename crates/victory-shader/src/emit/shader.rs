@@ -29,6 +29,13 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// A root SRV in [`ROOT_CBV_SPACE`] of a trace program that reads a
+/// structure's address out of a descriptor picked from the view heap by a
+/// computed index: a raw buffer of [`SLOT_VIEW_ADDRESSES_COUNT`] pairs of
+/// dwords, the title address of the buffer view at heap slot `i` (0: none).
+pub const SLOT_VIEW_ADDRESSES: u8 = 251;
+/// Slots in [`SLOT_VIEW_ADDRESSES`]: heap indices are clamped to it.
+pub const SLOT_VIEW_ADDRESSES_COUNT: u32 = 1 << 21;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -99,6 +106,13 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host computes: the low
+/// 32 bits of the title address of the buffer view at an index the shader
+/// computes from a root constant ([`crate::resource::RootIndexedView`]);
+/// [`USER_VIEW_ADDRESS_INDEXED`] + 1: its bits from 32 up. The user-data
+/// dword names the `RootIndexedView` (its position in the translated
+/// shader's list) whose table and constant are used.
+pub const USER_VIEW_ADDRESS_INDEXED: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

@@ -285,6 +285,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
     word(&mut out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
         for value in [
+            view.load.0 as u32,
+            view.load.1 as u32,
             u32::from(view.table_slot),
             u32::from(view.constant_slot),
             view.constant_dword,
@@ -355,6 +357,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         root_indexed_views.push(RootIndexedView {
+            load: (r.word()? as usize, r.word()? as usize),
             table_slot: u8::try_from(r.word()?).ok()?,
             constant_slot: u8::try_from(r.word()?).ok()?,
             constant_dword: r.word()?,
@@ -400,6 +403,7 @@ mod tests {
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
             root_indexed_views: vec![RootIndexedView {
+                load: (0, 0),
                 table_slot: 1,
                 constant_slot: 2,
                 constant_dword: 3,

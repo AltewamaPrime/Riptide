@@ -139,6 +139,9 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Whether the native program runs the ray-tracing node test (one of the
+    /// title's trace programs).
+    pub(crate) trace: bool,
 }
 
 #[cfg(windows)]
@@ -170,14 +173,19 @@ impl Shader {
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
+                        trace = t.trace,
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        let trace = self.programs().is_some_and(|all| uses_bvh(&all));
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            trace,
+                            error = %e,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        )
+                    }
                 }
                 done.ok()
             })
@@ -197,6 +205,19 @@ impl Shader {
 }
 
 #[cfg(windows)]
+/// Whether one of `programs` runs the ray-tracing node test (a trace
+/// program). The hunk's own decode is enough: the test is an instruction.
+fn uses_bvh(programs: &[victory_shader::NativeProgram]) -> bool {
+    programs.iter().any(|p| {
+        victory_shader::gfx10::decode(&p.code).is_ok_and(|insts| {
+            insts
+                .iter()
+                .any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
+        })
+    })
+}
+
+#[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
@@ -206,6 +227,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
+    let trace = uses_bvh(&programs);
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
@@ -232,6 +254,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores,
         stores_by_address,
         picks: Default::default(),
+        trace,
     })
 }
 
