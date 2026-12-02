@@ -1061,3 +1061,26 @@ recorded here so it does not.
 
 Nobody has shipped hardware RT on by default, nobody has published a parity comparison against the
 software path, and no third party has shown the RT cores did the work. Those are the three gaps.
+
+## 2026-12-02 - M0 gate: YES. The triangles were there all along.
+
+Offline analysis of the 2026-12-02 dump (docs/rt-m0-gate.md), no game, no GPU.
+
+- `pages.txt` is a real page directory (`title_page arena offset`), proved with three addresses
+  that land on valid version-6 headers.
+- **2,682 structures** found: 1,395 rehydrated static BLAS (`0x8002`), 762 compacted dynamic
+  (`0x8004`), 251 plain BLAS, 270 still packed (`0x8102`), 4 top-level.
+- **2,327,588 usable triangles** extracted (79.91 MiB of 3 x f32 vertices) from the element arrays -
+  1,234,578 degenerate and 23,513 non-finite skipped.
+- **Validation: 15,000 rays across three structures, 0 mismatches, 0 misses, worst relative t error
+  0** against `bvh.rs`.
+
+The one limitation: the 270 structures that were still packed at capture cannot be resolved offline,
+because their leaves name geometry and primitive indices into buffers the dump does not contain. That
+is a missing *geometry source*, not a missing packed layout - and 1,395 static structures carry their
+vertices inline, which is what a BLAS needs.
+
+Why this matters: the gate was "can we feed a BLAS at all". Answer yes, with 2.3 million triangles and
+an exact proof. M1 (one static BLAS at load) is now unblocked, and the walker that produced this is
+the same tool that feeds the real-data test corpus and the byte accounting in
+`docs/riptide-bvh-spillovers.md`.
