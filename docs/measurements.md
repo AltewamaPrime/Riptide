@@ -107,6 +107,47 @@ says the mechanism fired and then stopped.
 If a counter reads zero in the configuration you claim to have fixed, the honest
 conclusion is "not reproduced", not "fixed".
 
+## Picture proof
+
+A picture claim needs a number as well as a screenshot. `tools\picture-proof.ps1`
+compares two folders of captures on the same 6x4 grid:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\picture-proof.ps1 `
+  -A shots\baseline -B shots\candidate -Tolerance 2 -OutDir C:\proof
+```
+
+Frames are paired by sorted file name (index), so the folders must contain the same
+number of PNGs. A frame-count or frame-size mismatch is refused, not compared. For
+each pair:
+
+- the frame is split into 6 columns x 4 rows;
+- per tile, the metric is the mean over its pixels of the mean absolute RGB channel
+  difference (`(|dR|+|dG|+|dB|)/3`, 0-255);
+- a tile over `-Tolerance` (default 2) is flagged; `diff-<n>.png` in `-OutDir`
+  outlines it in red;
+- the line prints `tiles_over`, the worst tile and its difference, and the whole-frame
+  mean.
+
+Exit codes: `0` all tiles within tolerance; `1` at least one tile over; `2` refused
+(missing folder, no PNGs, count/size mismatch, bad arguments). `-OutDir` defaults to a
+temp directory, so set it when you want to keep the proof.
+
+For a real A/B, capture both runs at the same spot and time with
+`tools\capture-window.ps1`, then compare the two folders. Synthetic cases live in
+`tools\picture-proof.tests.ps1`: identical frames, one black tile, sub-tolerance
+noise, and both refusals. The default tolerance of 2 survived the synthetic 1-unit
+noise; a real scene's camera noise is the number that has to be measured before the
+result is quoted.
+
+A real A/B was captured on 2026-12-02 from the same save/boot, 1818x993, with no
+input: baseline vs `VICTORY_RT_POOL=1`. The idle-camera noise over 19 s put the
+worst tile at `69.592` (mean `17.502`), so the real A/B used `-Tolerance 70`: it
+gave `0/24` tiles over, worst `53.63`, mean `23.549`, exit 0. The known black-tile
+control at the same tolerance flagged `1/24` (worst `91.019`, mean `3.804`, exit 1)
+and outlined it; identical copies gave `0/24`. The default stays 2 for identical
+static captures; a live scene needs its measured tolerance.
+
 ## Pitfalls we have already hit
 
 - **A median over mixed poses** — the mistake above.
