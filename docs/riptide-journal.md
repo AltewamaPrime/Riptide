@@ -1030,3 +1030,34 @@ untranslated trace programs; #5 closed as superseded.
 
 The honest summary: two weeks of the 8-12 week plan were going to be spent on a preview API, and the
 real question was never CLAS - it is whether a packed structure can be unpacked on a capture.
+
+## 2026-12-02 - someone already shipped hardware RT, and it was slower
+
+Checked the field properly rather than the headlines. Two families have built real host DXR for this
+title (BLAS/TLAS from the title's builder calls, RayQuery per loop, software fallback for loops they
+could not lift):
+
+| attempt | numbers |
+|---|---|
+| VIctory-NVIDIA `v2026.11.30.01` (`VICTORY_HW_RT=1`) | **9-10 fps on, 17-18 off**, RTX 5070, 1440p |
+| Leslie-d-a `VIctory-NVIDIA-HWRT` | ~25 light / 22-23 mid / 19 heavy fps, RTX 5080 |
+| Kemerd `Broadside-RT` | hardware finds the hit, title still tests the leaf; trace 11-20 ms |
+
+**On a 5070, hardware traversal was about half the speed of the emulated path.** That is the single
+most important fact for the programme: it means the naive version does not pay, and the likely reason
+is per-frame AS build/refit cost. Our milestones are ordered to separate that from traversal:
+
+- M1 builds **one static BLAS at load, no refit**, and reports build time and bytes;
+- M2 compares one trace program against the emulated path on the same frame.
+
+If hardware traversal cannot beat the emulation even with a structure built once, the road is closed
+and we know it in weeks. If it can, the question is how much of the world is static - which is where
+clusters would later earn their preview status.
+
+Also corrected: the "Vice-Tay 63/64 strict DXR proofs, 21 fps on a 4090" line that floated around the
+field is **not supported by any source** - Vice-Tay's own document says the opposite (emulated node
+test, 59/64 trace programs, ~21 fps with RT **off**). It never entered our docs, and it is now
+recorded here so it does not.
+
+Nobody has shipped hardware RT on by default, nobody has published a parity comparison against the
+software path, and no third party has shown the RT cores did the work. Those are the three gaps.

@@ -37,8 +37,43 @@ Verified 2026-12-02 (`devblogs.microsoft.com/directx/clas-ptlas-preview/`, 28 Oc
 | OMM, SER | retail, Agility 1.619/1.620, driver 595+ | yes |
 
 So the first path is a plain BLAS built by us from extracted triangles, with the node test lowered to
-`RayQuery`. Clustered geometry is a later phase, only when Microsoft ships it retail. OMM and SER come
+`RayQuery`. Clustered geometry is a later phase, only when Microsoft ships it retail.
+
+One nuance worth stating because the numbers below force it: clusters exist exactly for the cost that
+sank the previous attempt (per-frame build/refit). The maintainer is willing to enable Developer Mode
+on their own machine, so a **clustered prototype branch** is legitimate *as an experiment* — it just
+cannot be the path a release depends on. Retail first, clusters as the follow-up if M2 shows the
+remaining cost is the build. OMM and SER come
 after M3, and only if a counter says the remaining cost is alpha or divergence.
+
+## Prior attempts, and what they measured
+
+Two things have already been built for this title, and both are evidence for what the milestone
+numbers will have to beat. Both families went offline in the 2026-12-01 DMCA, which is why the code
+is not vendored here.
+
+| attempt | what it built | numbers | source |
+|---|---|---|---|
+| VIctory-NVIDIA `v2026.11.30.01`, `VICTORY_HW_RT=1` (lineage of PR #3706) | host DXR **BLAS/TLAS from the title's builder calls**, `RayQuery` lifted per loop, with software fallback for any loop it could not lift | **9–10 fps with it on, 17–18 off**, RTX 5070, 1440p | release notes, 2026-11-30 |
+| Leslie-d-a `VIctory-NVIDIA-HWRT` (dakisback lineage) | same idea, broader lifting, BLAS refits | ~25 light / 22–23 mid / 19 heavy fps, RTX 5080, 1440p, short runs | repo README, 2026-11-30 |
+| Kemerd `Broadside-RT`, `VICTORY_RT_HW` | hardware finds the nearest hit, the title's code still tests the leaf | trace 11–20 ms/frame, worlds vetoed | branch, 2026-11-29 |
+
+**The important number is the first one: on a 5070, hardware traversal was about half the speed of the
+emulated path.** That is not a reason to stop — it is a reason to be precise about why. The most
+plausible cause is the one we already suspect: they refit or rebuilt acceleration structures per
+frame, so the build cost ate the traversal gain. That is exactly what our milestones are ordered to
+isolate:
+
+- **M1 measures build cost with no refit at all** (one static BLAS, built once at load),
+- **M2 compares one trace program against the emulated path on the same captured frame.**
+
+If hardware traversal cannot beat the emulation even with a structure built once, the road is closed
+and we will know in weeks, not months. If it does beat it, the question becomes how much of the world
+can be static — and that is where clusters would later earn their preview status.
+
+Nobody has shipped hardware RT on by default, nobody has published a parity comparison against the
+software path, and no third party has shown the RT cores did the work (no PIX/RGP capture). Those
+three are the gaps this programme is meant to close first.
 
 ## Milestones
 
@@ -119,8 +154,10 @@ that says which is left decides whether this happens.
 3. **Hit semantics** — edge rules, the sign of the determinant and the barycentric denominators must
    match `bvh.rs:228-270`; DXR's candidate/hit kinds are not the same shape.
 4. **Memory on 12 GB** — the arena pool is already 0.9–3.0 GB; AS scratch, BLAS and a TLAS sit on top.
-5. **Build cost per frame** — the title rebuilds and refits structures; a BLAS per structure per frame
-   would cost more than the emulation it replaces. M1 measures this before M2 trusts it.
+5. **Build cost per frame — now the top risk, with evidence.** On a 5070, a shipped hardware path
+   measured 9–10 fps against 17–18 for the emulation (see *Prior attempts*). If that was refit cost,
+   M1's no-refit measurement will show it; if it was traversal itself, the road is closed. Either
+   answer arrives cheaply because M1 and M2 are ordered to separate the two.
 
 ## What this is not
 
