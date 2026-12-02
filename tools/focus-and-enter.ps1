@@ -1,15 +1,15 @@
 # Focuses the running game window, presses Enter, and verifies it reached the
-#
-# KNOWN LIMIT, measured 2026-12-02: this title reads **raw input** and ignores every
-# kind of injected input - keybd_event, SendInput with scan codes, SendInput with VK,
-# and PostMessage of WM_KEYDOWN to its window. Four runs sat at the menu proving it.
-# SetForegroundWindow on the game also returns false from a background process, and
-# GetFocus() is 0 from ours, so the failure looks like "pressed, nothing happened".
-# Consequence: ONE PHYSICAL PRESS is required to leave the menu, every launch. This
-# script still focuses the window and presses (harmless, and it works on builds that
-# do accept input), but do not build a workflow that assumes it can enter alone:
-# wait for a human instead of timing out, and say so.
 # world by reading the run log. One game at a time: -Lock takes tools\game.lock.
+#
+# MEASURED BEHAVIOUR, 2026-12-02: the presses DO work with nobody at the keyboard.
+# The trap was focus, not input. Windows refuses SetForegroundWindow from a process
+# that is not already foreground, and a window can be foreground with no keyboard
+# focus - either way every key goes nowhere, which looks exactly like a game that
+# ignores synthetic input. What works: attach input to the FOREGROUND thread (not
+# the target's) and call SetForegroundWindow inside that attachment, then send each
+# key three ways - keybd_event, SendInput with a scan code, and PostMessage of
+# WM_KEYDOWN. Verified by a run that reached the world unattended after four runs
+# had failed on one method each; do not "simplify" this back to a single path.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\focus-and-enter.ps1 -Lock
 #
@@ -136,10 +136,19 @@ public static class FZ {
     BringWindowToTop(h);
     SetForegroundWindow(h);
     uint me = GetCurrentThreadId();
+    // The recipe that worked before: attach to the FOREGROUND thread's input queue,
+    // which is what lifts Windows' "you are not the foreground process" refusal.
+    IntPtr fg = GetForegroundWindow();
+    uint fpid; uint ft = fg == IntPtr.Zero ? 0u : GetWindowThreadProcessId(fg, out fpid);
+    if (ft != 0 && ft != me) {
+      AttachThreadInput(me, ft, true);
+      SetForegroundWindow(h);
+      AttachThreadInput(me, ft, false);
+    }
+    // And the target thread, for focus.
     uint tpid; uint target = GetWindowThreadProcessId(h, out tpid);
     if (target != 0 && target != me) {
       AttachThreadInput(me, target, true);
-      SetForegroundWindow(h);
       SetFocus(h);
       AttachThreadInput(me, target, false);
     }
@@ -213,13 +222,16 @@ for ($i = 0; $i -lt $Presses; $i++) {
     # little later; a Space also dismisses it. Send all three before waiting.
     [FZ]::ClickCenter($h)
     $null = [FZ]::TapScan(0x1C)
+    [FZ]::Tap(0x0D)
     [FZ]::PostKey($h, 13)
     Start-Sleep -Seconds 2
     $null = [FZ]::TapScan(0x39)
+    [FZ]::Tap(0x20)
     [FZ]::PostKey($h, 32)
     Start-Sleep -Seconds 2
     [FZ]::ClickCenter($h)
     $null = [FZ]::TapScan(0x1C)
+    [FZ]::Tap(0x0D)
     [FZ]::PostKey($h, 13)
     for ($s = 0; $s -lt 20; $s++) {
         Start-Sleep -Seconds 1
