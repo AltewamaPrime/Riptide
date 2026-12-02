@@ -52,7 +52,7 @@ shaders and emulates the one instruction.
    of the instruction. A plain Rust reference lives in
    `crates/victory-shader/src/bvh.rs`; tests run the emitted DXIL on the GPU
    over 311 ray/node cases and compare with the reference bit for bit.
-4. **The trace and shading programs translate** (59 of 64 trace programs, and
+4. **The trace and shading programs translate** (63 of 64 trace programs, and
    the irradiance-cache shading program). This needed lane masks treated as
    plain numbers on some paths, and exact forms for programs written for
    64-lane waves running on a GPU with 32-lane waves.
@@ -125,10 +125,12 @@ dispatches, faults and what came.
   cache 3.5, primary probes 2.3, shadows 1.6).
 - Captures made on 2026-11-25 (builder on or off) hang the card in a replay
   (cause unknown; do not try).
-- Five shadow-mask trace programs do not translate (a structure's address out
-  of a descriptor picked from the heap by a computed index: the host would have
-  to give a table of addresses by slot). The title did not create them in any
-  run so far.
+- The five shadow-mask trace programs: four now translate. Their structure
+  address comes out of a descriptor picked from the heap by a computed index;
+  the host now binds `SLOT_VIEW_ADDRESSES`, a pair of dwords per heap slot, and
+  the shader reads the pair. `CS_TraceShadowRays_FullAdaptive` still does not
+  translate: it reads a lane mask holding lanes elsewhere as data
+  (`0xae80`).
 - An access to a page that is not there is lost (a read gives zero, a store is
   dropped).
 - Not publicly documented, and assumed: the instruction's rounding, the order
@@ -171,3 +173,18 @@ It is off while the builder runs.
   and raw addresses.
 - `crates/victory-gpu/src/pipeline.rs`, `draw.rs`: the builder rule and the
   host side of root views and title memory.
+
+
+## Shadow-mask trace programs (2026-12-02)
+
+| hash | program | status |
+|---|---|---|
+| `96ccb14ef981fd85` | `CS_TraceShadowRays_Eighth` | translated |
+| `0e64f14fae060d04` | `CS_TraceShadowRays_Quarter` | translated |
+| `002e93a6cc2aa355` | `CS_TraceShadowRays_Half` | translated |
+| `07c93bfb77fecebb` | `CS_TraceShadowRays_Full` | translated |
+| `dbdbf36298727135` | `CS_TraceShadowRays_FullAdaptive` | refused: a lane mask holding lanes elsewhere read as data (0xae80) |
+
+The four translated through `SLOT_VIEW_ADDRESSES`; the host fills the table
+from `HostHeap::view_address` when it makes a view. The remaining one needs a
+lane-mask form outside the current lowering, not another address table.

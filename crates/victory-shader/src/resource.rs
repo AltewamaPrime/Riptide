@@ -129,6 +129,9 @@ pub struct Descriptor {
 /// the draw, using a table base and a root constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RootIndexedView {
+    /// The scalar load whose descriptor this is (the image test reads it
+    /// as data for the structure's address).
+    pub load: Site,
     pub table_slot: u8,
     pub constant_slot: u8,
     pub constant_dword: u32,
@@ -634,6 +637,7 @@ impl<'a> Tracer<'a> {
             return None;
         }
         Some(RootIndexedView {
+            load,
             table_slot: base.slot,
             constant_slot: constant.slot,
             constant_dword,
@@ -2627,6 +2631,7 @@ pub(crate) mod tests {
         assert_eq!(
             indexed.root_indexed_views,
             [RootIndexedView {
+                load: (0, 2),
                 table_slot: 7,
                 constant_slot: 0,
                 constant_dword: 0,

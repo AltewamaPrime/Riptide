@@ -1782,8 +1782,12 @@ impl State {
         slot: u8,
         dword: u32,
         memory: Option<&crate::memory::Ready>,
+        indexed: &[victory_shader::resource::RootIndexedView],
     ) -> u32 {
-        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{
+            USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_ADDRESS_INDEXED,
+            USER_VIEW_BIAS,
+        };
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
@@ -1811,6 +1815,21 @@ impl State {
                 _ => 0,
             };
         }
+        if kind == USER_VIEW_ADDRESS_INDEXED || kind == USER_VIEW_ADDRESS_INDEXED + 1 {
+            let Some(view) = indexed.get(dword as usize) else {
+                once!(kind, dword, "a shader takes the address of an indexed view that has no entry");
+                return 0;
+            };
+            let address = self.indexed_view_address(compute, view);
+            if address == 0 {
+                once!(slot, dword, "a shader takes the address of an indexed view that is not there: it reads 0");
+            }
+            return if kind == USER_VIEW_ADDRESS_INDEXED {
+                address as u32
+            } else {
+                (address >> 32) as u32
+            };
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;
@@ -1834,15 +1853,42 @@ impl State {
         }
     }
 
+    /// The title address the view at byte offset `byte_offset` of the table
+    /// in root slot `slot` starts at, 0 without one.
+    fn view_address_at(&self, compute: bool, slot: u8, byte_offset: u32) -> u64 {
+        match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => {
+                crate::descriptor::view(table + u64::from(byte_offset))
+                    .and_then(|view| crate::descriptor::host::view_address(&view))
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
     /// The title address the view at dword `dword` of the table in root
     /// slot `slot` starts at, 0 without one.
     fn view_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
-        match self.roots_ref(compute).get(usize::from(slot)) {
-            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
-                .and_then(|view| crate::descriptor::host::view_address(&view))
-                .unwrap_or(0),
-            _ => 0,
-        }
+        self.view_address_at(compute, slot, dword.wrapping_mul(4))
+    }
+
+    /// The title address of the view a translated trace program picks from
+    /// a table with a root constant: the same index the table plan uses.
+    fn indexed_view_address(
+        &self,
+        compute: bool,
+        view: &victory_shader::resource::RootIndexedView,
+    ) -> u64 {
+        let constant = self.user_value(
+            compute,
+            view.constant_slot,
+            RootType::Constants,
+            view.constant_dword,
+        );
+        let offset = view
+            .byte_offset
+            .wrapping_add(constant.wrapping_shl(u32::from(view.shift)));
+        self.view_address_at(compute, view.table_slot, offset)
     }
 
     /// For a shader that reads title memory by address
@@ -1884,6 +1930,10 @@ impl State {
         for u in &t.host.user_data {
             if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
+            } else if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS_INDEXED)
+                && let Some(view) = t.host.root_indexed_views.get(u.dword as usize)
+            {
+                addresses.push(self.indexed_view_address(compute, view));
             }
         }
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
@@ -2139,7 +2189,7 @@ impl State {
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref(), &t.host.root_indexed_views);
                         continue;
                     }
                     let fresh = made
@@ -2216,6 +2266,23 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
+                        // Ours: title addresses of the buffer views, by heap
+                        // slot, for a trace program that picks one by index.
+                        match self.heap_view_addresses(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader takes a view address without a view heap set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2248,6 +2315,7 @@ impl State {
                             slot,
                             0,
                             None,
+                            &t.host.root_indexed_views,
                         ));
                     }
                     // SAFETY: an open list; the address is in live memory.
@@ -2568,6 +2636,26 @@ impl State {
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Some(gpu)
+    }
+
+    /// The GPU address of the bound view heap's table of view addresses,
+    /// without running the bindless heap buffer/texture sweep.
+    fn heap_view_addresses(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.addresses_gpu()?;
+        // Tag bit 3 (distinct from the strides and heap-buffer tags).
+        if list.first_use(gpu as usize | 4)
+            && let Some(buffer) = host.addresses_buffer()
+        {
+            list.keep(buffer);
+        }
         Some(gpu)
     }
 
@@ -4294,7 +4382,7 @@ impl State {
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &t.host.user_data {
                 let v = match u.root {
-                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
+                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None, &t.host.root_indexed_views),
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
                 };
                 let _ = write!(text, " u{}={v:#x}", u.index);
