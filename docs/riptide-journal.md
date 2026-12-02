@@ -1001,3 +1001,32 @@ either. The maintainer looked at the same walls both ways. So the switch has not
 is out of the profile table, archived with that sentence in the file.
 
 This corrects the earlier entry that said the same thing on half the evidence. Both arms were run.
+
+## 2026-12-02 - the ray-tracing programme, and what the research changed
+
+Read the DXR situation at the source before planning (Microsoft's 2026-10-28 post, verified verbatim):
+
+- **CLAS and PTLAS are preview** and need **Windows Developer Mode**. Nothing people launch from Steam
+  can require that. The hardware is fine - NVIDIA lists "All RTX GPUs" - it is the API state.
+- **OMM and SER are retail** since Agility 1.619/1.620, driver 595+.
+- A CLAS is built from **indexed triangles** (<=256 triangles, <=256 vertices), there is no refit, and
+  **no D3D12 API reads triangles back out of a built BLAS**.
+
+Then read our own tree, which changed the shape of the plan twice:
+
+- **The triangles are inside the BVH**: a triangle node carries **five vertices inline** (3 x f32 at
+  bytes 0-59) plus a barycentric map (`bvh.rs:39-56`). There is no vertex or index buffer to find.
+- **But statics ship packed** (0x100) and are unpacked by the title's own rehydration programs; only
+  the header is understood in our code. That is the gate, not a detail.
+- **Replay with the builder on hangs** because the host-side ready-before/land-after contract
+  (`memory.rs:29-63`) is not replayed, and replay's restore set is every arena plus every raw-view
+  copy. "Cause unknown" in the doc is now a hypothesis with a place to start.
+
+So the programme (`docs/riptide-rt-programme.md`) is **retail first**: our own BLAS from extracted
+triangles, node test lowered to `RayQuery`, clustered geometry later if Microsoft ships it. Milestones
+M-1 (replay), M0 (the gate: rehydrate + extract + validate against `bvh.rs`), M1 (one static BLAS),
+M2 (one trace program on hardware), then M3-M5. Issues #25, #26, #27 carry them; #24 is the five
+untranslated trace programs; #5 closed as superseded.
+
+The honest summary: two weeks of the 8-12 week plan were going to be spent on a preview API, and the
+real question was never CLAS - it is whether a packed structure can be unpacked on a capture.
