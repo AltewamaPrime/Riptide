@@ -75,7 +75,11 @@ generated, so the change is in the emitter, not in a header.
 
 ## 2. Re-enter ray tracing on the hardware
 
-> **Status, 2026-12-02.** CLAS and PTLAS are **preview only** (Agility 1.722, and they require Windows
+> **Measured, 2026-12-02:** a compacted BLAS for the **entire captured static world** - 2,319,810
+> triangles in 2,196 structures - is **65.47 MiB** and builds in **1.48 s** (median 0.63 ms each),
+> with 0 mismatches on 3,000 hardware `RayQuery` rays against the CPU oracle. `RaytracingTier` 1.2 on
+> the 5070. Whatever stands between us and hardware ray tracing, it is not memory and not build cost.
+>> **Status, 2026-12-02.** CLAS and PTLAS are **preview only** (Agility 1.722, and they require Windows
 > Developer Mode), so they are not a first step for a layer people launch from Steam. OMM and SER are
 > retail. The programme is now the retail route first — our own BLAS from the title's inline triangles,
 > with the node test lowered to `RayQuery` — and the clustered path becomes a later phase. The plan,

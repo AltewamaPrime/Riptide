@@ -9,6 +9,13 @@ tried and rejected â€” with numbers, so nobody repeats the work.
 **1440p internal**, the title's own ray tracing on.
 
 ## Latest
+- **2026-12-02** - **the RT gate opened and the first structure was built.** From a 2.31 GiB arena
+  dump: 2,682 structures, **2,327,588 triangles** extracted and validated exactly against the
+  reference (15,000 rays, 0 mismatches). On the card, a compacted BLAS for the **whole static world**
+  is **65.47 MiB** and builds in **1.48 s**; 3,000 hardware `RayQuery` rays match the CPU oracle.
+  Next is the only question left that can stop it: whether hardware traversal is *faster* than the
+  emulated node test, per ray.
+
 
 - **2026-12-02** â€” read the field's best RT layer (`ReTerryDavis/ReVIctory`, RDNA4, 30 fps target)
   line by line. Its headline CPU mechanism â€” deferred list translation â€” **is already on in our
